@@ -1,4 +1,4 @@
-// 双向桥接 Android 原生端与 gemini.google.com 内容脚本（零附件版）
+// 双向桥接 Android 原生端与 gemini.google.com 内容脚本（v14 虚拟文件静默挂载 + 视觉隐藏版）
 let latestState = {
   type: "SYNC_CONTEXT_STATE",
   shareEnabled: true,
@@ -44,7 +44,8 @@ connectNativeHost();
 
 const FORWARD_TO_NATIVE_TYPES = new Set([
   "BEFORE_SEND",
-  "CONTEXT_SENT_ACK",
+  "ATTACH_SENT_ACK",
+  "GUARD_ALERT",
   "SEEK_VIDEO",
   "TOGGLE_SHARE",
   "ADD_REF_TAB",
@@ -72,7 +73,8 @@ browser.runtime.onConnect.addListener((port) => {
         port.postMessage({
           type: "BEFORE_SEND_RESULT",
           requestId: msg.requestId,
-          action: "PASS_THROUGH"
+          action: "GUARD_BLOCK",
+          reason: "原生桥接暂未连接，请稍候 1 秒重试"
         });
       } catch (_) {}
     }

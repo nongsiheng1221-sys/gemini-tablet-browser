@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "Chrome Glic Sidebar Bridge",
-  "version": "5.0.0",
-  "description": "CSP-immune Gecko wrappedJSObject StreamGenerate RPC context injection, clean bubbles, [MM:SS] video seeking, and dark-mode adaptive inline reference bar.",
+  "version": "6.0.0",
+  "description": "v14: Reliable silent page_context.md virtual file mounting, CSS attachment card hiding, foolproof empty-context guard, and [MM:SS] video seeking.",
   "browser_specific_settings": {
     "gecko": {
       "id": "gemini-bridge@tablet.local"

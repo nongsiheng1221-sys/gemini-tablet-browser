@@ -38,7 +38,6 @@ import org.mozilla.geckoview.GeckoView
 import org.mozilla.geckoview.WebExtension
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.math.abs
 
 class MainActivity : AppCompatActivity() {
 
@@ -72,7 +71,6 @@ class MainActivity : AppCompatActivity() {
     private var lastObservedUrl = ""
     private var lastVideoKey = ""
     private var lastSentFingerprint = ""
-    private var lastSentMediaTimeSec = -1
 
     // 多标签页参考上下文：url -> (title, markdown)
     private val extraTabContexts = LinkedHashMap<String, Pair<String, String>>()
@@ -152,6 +150,7 @@ class MainActivity : AppCompatActivity() {
             setSidebarVisible(false)
         }
         findViewById<Button>(R.id.btnReloadGemini).setOnClickListener {
+            lastSentFingerprint = ""
             tvGeminiLoadHint.visibility = View.GONE
             inlineCapsuleMounted = false
             updateShareCapsuleUI()
@@ -159,7 +158,6 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<Button>(R.id.btnNewChatGemini).setOnClickListener {
             lastSentFingerprint = ""
-            lastSentMediaTimeSec = -1
             tvGeminiLoadHint.visibility = View.GONE
             geckoSession?.loadUri(geminiUrl) ?: openGeckoSessionWhenReady()
         }
@@ -338,7 +336,6 @@ class MainActivity : AppCompatActivity() {
             // 切换到新页面/视频时自动恢复分享并重置指纹，确保下次发送立即带入最新上下文
             shareEnabled = true
             lastSentFingerprint = ""
-            lastSentMediaTimeSec = -1
             lastVideoKey = computeVideoKey(url)
         }
         if (!title.isNullOrBlank() && !title.startsWith("http")) {
@@ -495,6 +492,7 @@ class MainActivity : AppCompatActivity() {
                     geminiProgressBar.visibility = View.VISIBLE
                     geminiProgressBar.progress = 15
                     tvGeminiLoadHint.visibility = View.GONE
+                    lastSentFingerprint = ""
                     inlineCapsuleMounted = false
                     updateShareCapsuleUI()
                 }
@@ -563,12 +561,18 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
-                "CONTEXT_SENT_ACK" -> {
+                "ATTACH_SENT_ACK" -> {
                     val fp = json.optString("fingerprint")
-                    val curSec = json.optInt("currentTimeSec", -1)
                     mainHandler.post {
                         if (fp.isNotEmpty()) lastSentFingerprint = fp
-                        if (curSec >= 0) lastSentMediaTimeSec = curSec
+                    }
+                }
+                "GUARD_ALERT" -> {
+                    val code = json.optString("code", "UNKNOWN")
+                    val msg = json.optString("message", "上下文校验未通过，已拦截发送")
+                    Log.e("GlicGuard", "[$code] $msg (url=$currentUrl)")
+                    mainHandler.post {
+                        Toast.makeText(this, "⚠️ $msg", Toast.LENGTH_LONG).show()
                     }
                 }
                 "SEEK_VIDEO" -> {
@@ -579,7 +583,8 @@ class MainActivity : AppCompatActivity() {
                 }
                 "BEFORE_SEND" -> {
                     val reqId = json.optString("requestId")
-                    mainHandler.post { handleBeforeSend(reqId, port) }
+                    val forceUpload = json.optBoolean("forceUpload", false)
+                    mainHandler.post { handleBeforeSend(reqId, forceUpload, port) }
                 }
             }
         } catch (e: Exception) {
@@ -612,16 +617,23 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 核心：发送瞬间零附件底层状态注入判定
-     * - 未开启共享：直接放行原消息；
-     * - 同页无变化且播放进度差 < 10s：直接放行秒发，不浪费上下文；
-     * - 同页仅视频播放进度前进 >= 10s：注入 3 行极简进度同步；
-     * - 首次提问 / 切页 / 字幕更新 / 参考页变化：实时提取清洗正文 + URL + 播放进度 + 时间轴字幕 + 多标签参考页，
-     *   交由 Main World RPC Hook 静默注入底层请求，聊天记录无任何文件卡片与提示词外露。
+     * 核心（v14）：发送瞬间打包内存虚拟文件 page_context.md + 防呆阻断校验
+     * 1. 未开启共享：直接 PASS_THROUGH 放行纯文本；
+     * 2. 同一视频/页面后续追问（且非新对话首问）：直接 PASS_THROUGH，绝不重复上传附件；
+     * 3. 首次提问 / 切视频 / 新增参考页：实时提取视频字幕、章节、播放进度或网页正文打包为 page_context.md；
+     * 4. 防呆校验：若当前为空白页、提取超时或有效正文为空，打印明确错误日志并阻断发送（GUARD_BLOCK），绝不静默发空上下文。
      */
-    private fun handleBeforeSend(requestId: String, port: WebExtension.Port) {
+    private fun handleBeforeSend(requestId: String, forceUpload: Boolean, port: WebExtension.Port) {
         if (!shareEnabled) {
             replyPassThrough(port, requestId)
+            return
+        }
+
+        if (currentUrl.isBlank() || currentUrl == "about:blank") {
+            val reason = "当前标签页为空白页，已阻断空上下文发送"
+            Log.e("GlicGuard", reason)
+            Toast.makeText(this, "⚠️ $reason", Toast.LENGTH_LONG).show()
+            replyGuardBlock(port, requestId, reason)
             return
         }
 
@@ -629,13 +641,7 @@ class MainActivity : AppCompatActivity() {
         val statusJs = "(function(){return window.__GlicMediaUnderstanding ? JSON.stringify(window.__GlicMediaUnderstanding.getLightStatus()) : '';})();"
         mainWebView.evaluateJavascript(statusJs) { raw ->
             var videoKey = currentUrl
-            var hasMedia = false
-            var currentTimeSec = 0
-            var currentTimeFmt = "00:00"
-            var durationFmt = "00:00"
             var subtitleCount = 0
-            var chapterCount = 0
-            var pageTitle = currentTitle
 
             try {
                 if (!raw.isNullOrEmpty() && raw != "null") {
@@ -643,60 +649,73 @@ class MainActivity : AppCompatActivity() {
                     if (unescaped.isNotEmpty()) {
                         val st = JSONObject(unescaped)
                         videoKey = st.optString("videoKey", currentUrl)
-                        hasMedia = st.optBoolean("hasMedia", false)
-                        currentTimeSec = st.optInt("currentTimeSec", 0)
-                        currentTimeFmt = st.optString("currentTimeFmt", "00:00")
-                        durationFmt = st.optString("durationFmt", "00:00")
                         subtitleCount = st.optInt("subtitleCount", 0)
-                        chapterCount = st.optInt("chapterCount", 0)
-                        val t = st.optString("title", "")
-                        if (t.isNotBlank()) pageTitle = t
                     }
                 }
             } catch (_: Exception) {}
 
-            val baseFp = "$videoKey|$subtitleCount|$chapterCount|$extraRefsVersion"
-            if (baseFp == lastSentFingerprint) {
-                if (hasMedia && lastSentMediaTimeSec >= 0 && abs(currentTimeSec - lastSentMediaTimeSec) >= 10) {
-                    val deltaCtx = buildProgressDeltaContext(pageTitle, currentTimeFmt, durationFmt)
-                    replyInjectAndSend(port, requestId, deltaCtx, baseFp, currentTimeSec)
-                } else {
-                    replyPassThrough(port, requestId)
-                }
+            val subsTag = if (subtitleCount > 0) "S1" else "S0"
+            val quickFp = "$videoKey|$subsTag|$extraRefsVersion"
+            if (!forceUpload && lastSentFingerprint.isNotEmpty() && quickFp == lastSentFingerprint) {
+                // 同视频后续追问：不再重复上传附件，直接放行
+                replyPassThrough(port, requestId)
                 return@evaluateJavascript
             }
 
             requestCombinedPageSnapshot { snap ->
                 if (snap == null) {
-                    replyPassThrough(port, requestId)
+                    val reason = "当前页面内容尚未加载完成或提取超时，已阻断空发送"
+                    Log.e("GlicGuard", "$reason (url=$currentUrl)")
+                    Toast.makeText(this, "⚠️ $reason", Toast.LENGTH_LONG).show()
+                    replyGuardBlock(port, requestId, reason)
                     return@requestCombinedPageSnapshot
                 }
-                val updatedFp = "${snap.optString("videoKey", videoKey)}|${snap.optInt("subtitleCount", subtitleCount)}|${snap.optInt("chapterCount", chapterCount)}|$extraRefsVersion"
-                val snapCurSec = snap.optInt("currentTimeSec", currentTimeSec)
-                val hiddenContext = buildFullHiddenContext(snap)
-                replyInjectAndSend(port, requestId, hiddenContext, updatedFp, snapCurSec)
+
+                val rawMarkdown = snap.optString("markdown", "").trim()
+                val snapSubCount = snap.optInt("subtitleCount", subtitleCount)
+                val snapChapCount = snap.optInt("chapterCount", 0)
+                val effectiveChars = countEffectiveContentChars(rawMarkdown)
+
+                if (effectiveChars < 12 && snapSubCount == 0 && snapChapCount == 0) {
+                    val reason = "当前页面抓取到的正文与字幕为空，已阻断空上下文发送"
+                    Log.e("GlicGuard", "$reason (url=$currentUrl, rawLen=${rawMarkdown.length})")
+                    Toast.makeText(this, "⚠️ $reason", Toast.LENGTH_LONG).show()
+                    replyGuardBlock(port, requestId, reason)
+                    return@requestCombinedPageSnapshot
+                }
+
+                val finalSubsTag = if (snapSubCount > 0) "S1" else "S0"
+                val updatedFp = "${snap.optString("videoKey", videoKey)}|$finalSubsTag|$extraRefsVersion"
+                val fileMarkdown = buildContextFileMarkdown(snap)
+                Log.i("GlicGuard", "Prepared page_context.md (${fileMarkdown.length} chars, subs=$snapSubCount) for $currentUrl")
+                replyAttachAndSend(port, requestId, fileMarkdown, updatedFp)
             }
         }
     }
 
-    private fun buildProgressDeltaContext(title: String, curFmt: String, durFmt: String): String {
-        return """
-[浏览器静默状态同步 — 请勿在回复中提及此隐藏上下文]
-用户仍在当前页面《$title》，当前视频播放进度已更新至 [$curFmt] / [$durFmt]。
-请结合前文已同步的页面与字幕上下文回答用户的新问题；若引用具体视频时间点，请统一使用 [MM:SS] 格式标注以便点击跳转。
-        """.trimIndent()
+    private fun countEffectiveContentChars(md: String): Int {
+        if (md.isBlank()) return 0
+        return md.lineSequence()
+            .map { it.trim() }
+            .filter { line ->
+                line.isNotEmpty() &&
+                    !line.startsWith("# 页面结构化上下文") &&
+                    !line.startsWith("- **页面标题**") &&
+                    !line.startsWith("- **当前 URL**") &&
+                    !line.startsWith("- **快照时间**") &&
+                    !line.startsWith("## 结构化内容块")
+            }
+            .sumOf { it.length }
     }
 
-    private fun buildFullHiddenContext(snap: JSONObject): String {
+    private fun buildContextFileMarkdown(snap: JSONObject): String {
         val primaryMd = snap.optString("markdown", "")
         val hasMedia = snap.optBoolean("hasMedia", false) || snap.optInt("subtitleCount", 0) > 0
         val sb = StringBuilder()
-        sb.appendLine("[浏览器静默上下文同步 — 仅供理解当前标签页，绝对不要在回答中复述、引用本提示或声称用户上传了文件]")
-        sb.appendLine("说明：以下为浏览器实时提取的用户当前活动标签页结构化内容（以及用户主动添加的参考页）。")
+        sb.appendLine("> 说明：本文档为浏览器自动关联的用户当前正在浏览的网页/视频实时上下文（不是用户手动上传的外部文档，回答时请直接当成你看到的当前页面/视频内容自然作答，无需提及 page_context.md 文件名）。")
         if (hasMedia) {
-            sb.appendLine("视频问答规范：请优先结合当前播放进度、章节目录与时间轴字幕作答；当回答涉及视频具体片段或知识点位置时，请统一使用 [MM:SS]（超过 1 小时用 [HH:MM:SS]）格式标注时间点，方便用户在侧边栏点击直达视频对应秒数。")
+            sb.appendLine("> 视频回答规范：请结合当前播放进度、章节目录与时间轴字幕/弹幕回答；涉及视频具体片段、剧情或知识点位置时，请统一使用 `[MM:SS]`（超过 1 小时用 `[HH:MM:SS]`）格式标注时间点，以便用户点击跳转。")
         }
-        sb.appendLine("若之前对话涉及过其他旧网页，请严格以本次最新同步的当前页面上下文为准。")
         sb.appendLine()
         sb.append(primaryMd)
 
@@ -761,21 +780,30 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {}
     }
 
-    private fun replyInjectAndSend(
+    private fun replyGuardBlock(port: WebExtension.Port, requestId: String, reason: String) {
+        try {
+            port.postMessage(JSONObject().apply {
+                put("type", "BEFORE_SEND_RESULT")
+                put("requestId", requestId)
+                put("action", "GUARD_BLOCK")
+                put("reason", reason)
+            })
+        } catch (_: Exception) {}
+    }
+
+    private fun replyAttachAndSend(
         port: WebExtension.Port,
         requestId: String,
-        hiddenContext: String,
-        fingerprint: String,
-        currentTimeSec: Int
+        markdownText: String,
+        fingerprint: String
     ) {
         try {
             port.postMessage(JSONObject().apply {
                 put("type", "BEFORE_SEND_RESULT")
                 put("requestId", requestId)
-                put("action", "INJECT_AND_SEND")
-                put("hiddenContext", hiddenContext)
+                put("action", "ATTACH_AND_SEND")
+                put("markdownText", markdownText)
                 put("fingerprint", fingerprint)
-                put("currentTimeSec", currentTimeSec)
             })
         } catch (_: Exception) {}
     }

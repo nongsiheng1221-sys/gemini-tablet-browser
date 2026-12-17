@@ -1,15 +1,13 @@
-// 模块 3 核心内容脚本（v13 — run_at: document_start）：
-// 根因修复：gemini.google.com 启用了严格的 'strict-dynamic' nonce CSP 与 Trusted Types，会拦截一切 DOM <script> 注入；
-// 本脚本改用 GeckoView 原生特权 window.wrappedJSObject + exportFunction 直接在底层 Hook XMLHttpRequest 与 fetch：
-// 1. 完全绕过页面 CSP 与 Trusted Types，零文件附件、零拦截软键盘/触摸事件；
-// 2. 用户点击发送或软键盘回车时，Angular 原生渲染纯文本气泡，底层 StreamGenerate 请求自动异步拉取并静默注入当前页面/视频/字幕上下文；
-// 3. 自动净化历史对话回显，将 AI 回复中的 [MM:SS] 解析为可点击胶囊跳转左侧视频，并自适应 Gemini 深色/浅色主题。
+// 模块 3 核心内容脚本（v14 — 虚拟文件静默挂载 + CSS 隐藏附件卡片 + 防呆阻断校验）：
+// 1. 彻底移除不可靠的网页状态机/RPC Hook，恢复 100% 稳定的官方文件上传通道（内存虚拟文件 page_context.md）；
+// 2. 采用 GeckoView 原生 wrappedJSObject 构造主世界 File/DataTransfer，通过 4 级递进通道（Paste -> DragDrop -> FileInput -> 静默唤醒延迟上传器）确保 100% 挂载成功；
+// 3. CSS + DOM 双重精准隐藏聊天记录与输入框内的 page_context.md 附件卡片（display: none !important），界面只保留纯文本提问与回答；
+// 4. 防呆校验：若抓取到的页面内容为空或虚拟文件挂载/上传失败，明确打印 [Glic Guard] 错误日志并弹窗/胶囊告警，绝不静默发出空上下文消息；
+// 5. 保留深浅色自适应「正在分享 + 添加参考页」胶囊栏与 AI 回复 [MM:SS] 点击跳转视频。
 (function () {
   "use strict";
 
-  const CTX_START_MARKER = "[GLIC_CTX_START]";
-  const CTX_END_MARKER = "[GLIC_CTX_END]";
-  const CTX_SENTINEL = "\u2063";
+  const CONTEXT_FILENAME = "page_context.md";
 
   let contextState = {
     shareEnabled: true,
@@ -20,18 +18,15 @@
   };
 
   let bgPort = null;
+  let isIntercepting = false;
+  let bypassNextSend = false;
   let inlineCapsuleMounted = false;
-  let syncFlashActive = false;
-  let syncFlashTimer = null;
-  let lastActiveUserDraft = "";
+  let pillBannerState = null; // null | { kind: "loading" | "ok" | "error", text: string }
+  let pillBannerTimer = null;
   let pendingBeforeSend = new Map();
   let reqSeq = 1;
 
-  function normText(s) {
-    return String(s || "").replace(/\s+/g, " ").trim();
-  }
-
-  // ===== 1. 注入窄屏适配 + 深浅色自适应胶囊样式（<style> 不受 script-src / TrustedTypes 限制） =====
+  // ===== 1. 注入窄屏 CSS + 隐藏 page_context.md 附件卡片 CSS + 深浅色胶囊样式 =====
   function injectStyles() {
     if (document.getElementById("glic-narrow-css")) return;
     const style = document.createElement("style");
@@ -52,6 +47,36 @@
           padding-left: 8px !important;
           padding-right: 8px !important;
         }
+      }
+
+      /* 核心要求 2：彻底隐藏聊天记录气泡中的 page_context.md 附件预览卡片 */
+      user-query [data-glic-hidden-file="1"],
+      .user-query-container [data-glic-hidden-file="1"],
+      .chat-history [data-glic-hidden-file="1"],
+      conversation-turn [data-glic-hidden-file="1"],
+      [data-test-id*="user-query"] [data-glic-hidden-file="1"],
+      user-query [aria-label*="page_context.md"],
+      user-query [title*="page_context.md"],
+      .user-query-container [aria-label*="page_context.md"],
+      .user-query-container [title*="page_context.md"],
+      user-query uploader-file-preview:has([aria-label*="page_context"]),
+      user-query xap-file-preview:has([aria-label*="page_context"]) {
+        display: none !important;
+      }
+
+      /* 输入框上传瞬间的 page_context.md 预览卡片设为 1px 全透明脱离文档流：
+         既不打断 Angular 上传组件生命周期，又让视觉零闪烁、输入框零跳动 */
+      input-container [data-glic-hidden-file="1"],
+      .input-area-container [data-glic-hidden-file="1"] {
+        position: absolute !important;
+        width: 1px !important;
+        height: 1px !important;
+        opacity: 0 !important;
+        overflow: hidden !important;
+        pointer-events: none !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        border: 0 !important;
       }
 
       /* AI 回复内 [MM:SS] 双向跳转时间轴胶囊 */
@@ -110,7 +135,7 @@
         display: inline-flex;
         align-items: center;
         gap: 5px;
-        max-width: 215px;
+        max-width: 225px;
         flex-shrink: 0;
         height: 28px;
         padding: 0 10px;
@@ -124,9 +149,19 @@
         box-sizing: border-box;
         transition: background-color 0.2s ease, border-color 0.2s ease;
       }
-      .glic-ctx-chip.synced {
+      .glic-ctx-chip.status-loading {
+        border-color: #A8C7FA !important;
+        background: rgba(168, 199, 250, 0.24) !important;
+      }
+      .glic-ctx-chip.status-ok {
         border-color: #81C995 !important;
-        background: rgba(129, 201, 149, 0.2) !important;
+        background: rgba(129, 201, 149, 0.22) !important;
+      }
+      .glic-ctx-chip.status-error {
+        border-color: #F28B82 !important;
+        background: rgba(242, 139, 130, 0.22) !important;
+        color: #B3261E !important;
+        max-width: 280px;
       }
       .glic-ctx-chip.paused {
         border-color: #DADCE0;
@@ -178,12 +213,16 @@
         box-sizing: border-box;
       }
 
-      /* 深色模式自适应（匹配 Gemini Hydrogen 深色背景） */
+      /* 深色模式自适应 */
       body.dark-theme .glic-ctx-chip,
       [data-theme="dark"] .glic-ctx-chip {
         background: rgba(168, 199, 250, 0.14);
         border-color: rgba(168, 199, 250, 0.30);
         color: #E3E3E3;
+      }
+      body.dark-theme .glic-ctx-chip.status-error,
+      [data-theme="dark"] .glic-ctx-chip.status-error {
+        color: #F28B82 !important;
       }
       body.dark-theme .glic-ctx-chip.paused,
       [data-theme="dark"] .glic-ctx-chip.paused {
@@ -207,7 +246,123 @@
     (document.head || document.documentElement).appendChild(style);
   }
 
-  // ===== 2. 非侵入式记录用户最后输入的草稿（绝不 preventDefault，不干扰软键盘与按钮点击） =====
+  function setPillBanner(kind, text, autoClearMs) {
+    pillBannerState = kind ? { kind, text } : null;
+    renderInlineContextBar();
+    if (pillBannerTimer) {
+      clearTimeout(pillBannerTimer);
+      pillBannerTimer = null;
+    }
+    if (kind && autoClearMs > 0) {
+      pillBannerTimer = setTimeout(() => {
+        pillBannerState = null;
+        renderInlineContextBar();
+      }, autoClearMs);
+    }
+  }
+
+  function emitGuardError(code, message) {
+    console.error(`[Glic Guard] (${code}) ${message}`);
+    setPillBanner("error", `⚠️ ${message}`, 5500);
+    if (bgPort) {
+      try {
+        bgPort.postMessage({
+          type: "GUARD_ALERT",
+          code,
+          message
+        });
+      } catch (_) {}
+    }
+  }
+
+  // ===== 2. 精准识别并标记 page_context.md 附件预览卡片（绝不误伤用户文字气泡） =====
+  function isPureContextFileCardElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (
+      el.id === "glic-input-context-bar" ||
+      el.querySelector(
+        '#glic-input-context-bar, rich-textarea, [contenteditable="true"], textarea, .query-text, [data-test-id="user-query-text"]'
+      )
+    ) {
+      return false;
+    }
+    const raw = (el.textContent || "").replace(/\s+/g, " ").trim();
+    if (!raw.toLowerCase().includes("page_context")) return false;
+    if (raw.length > 140) return false;
+
+    // 剥离已知文件卡片固定词（文件名、后缀、图标字面量、文件大小），若还剩任何用户提问文字则立即停止上溯！
+    const stripped = raw
+      .replace(/page_context\.(md|txt)/gi, "")
+      .replace(/\b(markdown|plain\s*text|text|md|txt|document|file|description|draft|article|insert_drive_file|close|cancel|clear|remove|uploading)\b/gi, "")
+      .replace(/(文档|文本|文件|正在上传|上传中|移除|删除|取消)/g, "")
+      .replace(/\b\d+(\.\d+)?\s*(b|kb|mb)\b/gi, "")
+      .replace(/[\s·•\-_.,()/\\|✕×]+/g, "")
+      .trim();
+
+    return stripped.length === 0;
+  }
+
+  function tagContextFileCards() {
+    if (!document.body) return;
+
+    // 2A. 先标记带有 aria-label / title 属性的附件节点
+    const attrMatches = document.querySelectorAll(
+      '[aria-label*="page_context."], [title*="page_context."], [data-test-id*="file"]'
+    );
+    for (let i = 0; i < attrMatches.length; i++) {
+      const node = attrMatches[i];
+      if (!isPureContextFileCardElement(node)) continue;
+      let card = node;
+      while (
+        card.parentElement &&
+        card.parentElement !== document.body &&
+        !card.parentElement.matches(
+          "user-query, .user-query-container, conversation-turn, .chat-history, input-container, .input-area-container"
+        ) &&
+        isPureContextFileCardElement(card.parentElement)
+      ) {
+        card = card.parentElement;
+      }
+      if (card.getAttribute("data-glic-hidden-file") !== "1") {
+        card.setAttribute("data-glic-hidden-file", "1");
+      }
+    }
+
+    // 2B. 遍历文本节点捕获纯 <span>page_context.md</span> 渲染的卡片
+    const scopes = document.querySelectorAll(
+      "user-query, .user-query-container, conversation-turn, input-container, .input-area-container"
+    );
+    for (let s = 0; s < scopes.length; s++) {
+      const scope = scopes[s];
+      if (!(scope.textContent || "").includes("page_context.")) continue;
+      const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+      let tNode;
+      while ((tNode = walker.nextNode())) {
+        const val = tNode.nodeValue || "";
+        if (!val.includes("page_context.md") && !val.includes("page_context.txt")) continue;
+        let el = tNode.parentElement;
+        if (!el || !isPureContextFileCardElement(el)) continue;
+
+        let card = el;
+        while (
+          card.parentElement &&
+          card.parentElement !== scope &&
+          card.parentElement !== document.body &&
+          !card.parentElement.matches(
+            "user-query, .user-query-container, conversation-turn, .chat-history, input-container, .input-area-container"
+          ) &&
+          isPureContextFileCardElement(card.parentElement)
+        ) {
+          card = card.parentElement;
+        }
+        if (card.getAttribute("data-glic-hidden-file") !== "1") {
+          card.setAttribute("data-glic-hidden-file", "1");
+        }
+      }
+    }
+  }
+
+  // ===== 3. 输入框与发送按钮查找 =====
   function findEditor() {
     return (
       document.querySelector('rich-textarea .ql-editor[contenteditable="true"]') ||
@@ -217,521 +372,511 @@
     );
   }
 
-  function snapshotEditorDraft() {
+  function getComposerRoot() {
     const ed = findEditor();
-    if (!ed) return;
-    const t = (
-      ed.tagName === "TEXTAREA" ? ed.value || "" : ed.innerText || ed.textContent || ""
-    ).trim();
-    if (t && !t.includes(CTX_START_MARKER)) {
-      lastActiveUserDraft = t;
-    }
+    return (
+      document.querySelector("input-container") ||
+      document.querySelector(".input-area-container") ||
+      (ed && ed.closest("form, .input-area")) ||
+      document.body
+    );
   }
 
-  document.addEventListener("input", snapshotEditorDraft, true);
-  document.addEventListener("keydown", snapshotEditorDraft, true);
-  document.addEventListener("pointerdown", snapshotEditorDraft, true);
-  document.addEventListener("touchstart", snapshotEditorDraft, { capture: true, passive: true });
+  function findSendButton() {
+    const direct =
+      document.querySelector("button.send-button") ||
+      document.querySelector(".send-button-container button") ||
+      document.querySelector("button.submit") ||
+      document.querySelector('button[aria-label*="发送"]') ||
+      document.querySelector('button[aria-label*="Send"]') ||
+      document.querySelector('button[aria-label*="提交"]') ||
+      document.querySelector('button[aria-label*="Submit"]') ||
+      document.querySelector('button[mattooltip*="发送"]') ||
+      document.querySelector('button[mattooltip*="Send"]');
+    if (direct) return direct;
 
-  // ===== 3. 向 Android 原生端实时拉取当前页/视频/字幕快照 =====
-  function requestBeforeSendPackage(userText) {
-    return new Promise((resolve) => {
-      if (!bgPort) {
-        connectBackground();
+    const root = getComposerRoot();
+    const icons = root.querySelectorAll("mat-icon");
+    for (let i = 0; i < icons.length; i++) {
+      const ic = icons[i];
+      const name = (
+        ic.getAttribute("fonticon") ||
+        ic.getAttribute("data-mat-icon-name") ||
+        ic.textContent ||
+        ""
+      )
+        .trim()
+        .toLowerCase();
+      if (name === "send" || name === "arrow_upward") {
+        const btn = ic.closest("button");
+        if (btn) return btn;
       }
+    }
+    return null;
+  }
+
+  function isSendButtonTarget(el) {
+    if (!el || typeof el.closest !== "function") return null;
+    const btn = el.closest("button");
+    if (!btn || btn.closest("#glic-input-context-bar")) return null;
+    if (
+      btn.matches(
+        'button.send-button, .send-button-container button, button.submit, button[aria-label*="发送"], button[aria-label*="Send"], button[aria-label*="提交"], button[aria-label*="Submit"], button[mattooltip*="发送"], button[mattooltip*="Send"]'
+      )
+    ) {
+      return btn;
+    }
+    const icons = btn.querySelectorAll("mat-icon");
+    for (let i = 0; i < icons.length; i++) {
+      const name = (
+        icons[i].getAttribute("fonticon") ||
+        icons[i].getAttribute("data-mat-icon-name") ||
+        icons[i].textContent ||
+        ""
+      )
+        .trim()
+        .toLowerCase();
+      if (name === "send" || name === "arrow_upward") return btn;
+    }
+    return null;
+  }
+
+  function getEditorText(editor) {
+    if (!editor) return "";
+    return (
+      editor.tagName === "TEXTAREA"
+        ? editor.value || ""
+        : editor.innerText || editor.textContent || ""
+    ).trim();
+  }
+
+  function isButtonEnabled(btn) {
+    if (!btn) return false;
+    return (
+      !btn.disabled &&
+      btn.getAttribute("aria-disabled") !== "true" &&
+      !btn.classList.contains("mat-mdc-button-disabled") &&
+      !btn.classList.contains("disabled")
+    );
+  }
+
+  // ===== 4. 虚拟文件 page_context.md 挂载检测与 4 级递进静默挂载流水线 =====
+  function countComposerAttachments() {
+    const root = getComposerRoot();
+    if (!root) return 0;
+    const textHits = ((root.textContent || "").match(/page_context\.(md|txt)/gi) || []).length;
+    const nodes = root.querySelectorAll(
+      'uploader-file-preview, xap-file-preview, .file-preview, .attachment-preview, [data-test-id*="file-preview"], [data-test-id*="attachment"], [aria-label*="page_context."], [title*="page_context."]'
+    );
+    return textHits + nodes.length;
+  }
+
+  function sleep(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+  }
+
+  async function mountVirtualContextFile(markdownText) {
+    const diag = [];
+    const beforeCount = countComposerAttachments();
+    const editor = findEditor();
+    const composerRoot = getComposerRoot();
+    const pageWin = window.wrappedJSObject;
+
+    // 构造双份 DataTransfer：
+    // 1) pageDt 属于主世界 (pageWin)，供 ClipboardEvent / DragEvent 给 Angular 直接读取；
+    // 2) csDt 属于内容脚本 Xray WebIDL，供 HTMLInputElement.files 直接赋值。
+    let pageDt = null;
+    if (pageWin && typeof cloneInto === "function") {
+      try {
+        const parts = cloneInto([markdownText], pageWin);
+        const opts = cloneInto({ type: "text/plain", lastModified: Date.now() }, pageWin);
+        const pageFile = new pageWin.File(parts, CONTEXT_FILENAME, opts);
+        pageDt = new pageWin.DataTransfer();
+        pageDt.items.add(pageFile);
+      } catch (e) {
+        diag.push(`pageDt_err:${e && e.message ? e.message : e}`);
+      }
+    }
+
+    let csDt = null;
+    try {
+      const csFile = new File([markdownText], CONTEXT_FILENAME, {
+        type: "text/plain",
+        lastModified: Date.now()
+      });
+      csDt = new DataTransfer();
+      csDt.items.add(csFile);
+    } catch (e) {
+      diag.push(`csDt_err:${e && e.message ? e.message : e}`);
+    }
+
+    const checkMounted = () => {
+      tagContextFileCards();
+      return countComposerAttachments() > beforeCount;
+    };
+
+    // --- 通道 A：模拟主世界 ClipboardEvent('paste') ---
+    if (pageDt && pageWin) {
+      try {
+        const pasteTarget = editor || composerRoot;
+        if (editor) editor.focus();
+        const pasteInit = cloneInto({ bubbles: true, cancelable: true }, pageWin);
+        pasteInit.clipboardData = pageDt;
+        const pasteEv = new pageWin.ClipboardEvent("paste", pasteInit);
+        (pasteTarget.wrappedJSObject || pasteTarget).dispatchEvent(pasteEv);
+        diag.push("paste_dispatched");
+      } catch (e) {
+        diag.push(`paste_err:${e && e.message ? e.message : e}`);
+      }
+      await sleep(280);
+      if (checkMounted()) return { ok: true, channel: "paste", diag: diag.join("|") };
+    }
+
+    // --- 通道 B：模拟主世界 DragEvent('dragenter' -> 'dragover' -> 'drop') ---
+    if (pageDt && pageWin) {
+      try {
+        const dropTargets = [
+          document.querySelector("xap-deferred-uploader"),
+          document.querySelector("uploader"),
+          composerRoot,
+          editor
+        ].filter(Boolean);
+
+        for (const target of dropTargets) {
+          const rawTarget = target.wrappedJSObject || target;
+          for (const evtName of ["dragenter", "dragover", "drop"]) {
+            const dragInit = cloneInto({ bubbles: true, cancelable: true }, pageWin);
+            dragInit.dataTransfer = pageDt;
+            const dragEv = new pageWin.DragEvent(evtName, dragInit);
+            rawTarget.dispatchEvent(dragEv);
+          }
+        }
+        diag.push("drop_dispatched");
+      } catch (e) {
+        diag.push(`drop_err:${e && e.message ? e.message : e}`);
+      }
+      await sleep(300);
+      if (checkMounted()) return { ok: true, channel: "drop", diag: diag.join("|") };
+    }
+
+    // 辅助函数：向指定 <input type="file"> 注入文件并触发 change/input
+    const injectIntoFileInput = (inputEl) => {
+      let assigned = false;
+      if (csDt) {
+        try {
+          inputEl.files = csDt.files;
+          assigned = inputEl.files && inputEl.files.length > 0;
+        } catch (_) {}
+      }
+      if (!assigned && pageDt && inputEl.wrappedJSObject) {
+        try {
+          inputEl.wrappedJSObject.files = pageDt.files;
+          assigned = true;
+        } catch (_) {}
+      }
+      if (pageWin && inputEl.wrappedJSObject) {
+        const evInit = cloneInto({ bubbles: true }, pageWin);
+        inputEl.wrappedJSObject.dispatchEvent(new pageWin.Event("change", evInit));
+        inputEl.wrappedJSObject.dispatchEvent(new pageWin.Event("input", evInit));
+      } else {
+        inputEl.dispatchEvent(new Event("change", { bubbles: true }));
+        inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      return assigned;
+    };
+
+    // --- 通道 C：页面已有隐藏 <input type="file"> 直接赋值 ---
+    const existingInputs = Array.from(document.querySelectorAll('input[type="file"]'));
+    if (existingInputs.length > 0) {
+      for (const inp of existingInputs) {
+        try {
+          injectIntoFileInput(inp);
+        } catch (e) {
+          diag.push(`inputC_err:${e && e.message ? e.message : e}`);
+        }
+      }
+      diag.push(`existing_inputs:${existingInputs.length}`);
+      await sleep(320);
+      if (checkMounted()) return { ok: true, channel: "file_input", diag: diag.join("|") };
+    }
+
+    // --- 通道 D：静默拦截延迟上传器（点击 ＋ 唤醒 <input type="file"> 但阻止弹出系统文件选择器） ---
+    if (pageWin && typeof exportFunction === "function") {
+      const origInputClick = pageWin.HTMLInputElement.prototype.click;
+      let intercepted = false;
+      try {
+        pageWin.HTMLInputElement.prototype.click = exportFunction(function () {
+          try {
+            const typeStr = String(this.type || "").toLowerCase();
+            if (typeStr === "file") {
+              intercepted = true;
+              injectIntoFileInput(this);
+              return;
+            }
+          } catch (_) {}
+          return origInputClick.call(this.wrappedJSObject || this);
+        }, pageWin);
+
+        const plusBtn =
+          composerRoot.querySelector(
+            'xap-deferred-uploader button, uploader button, button.upload-card-button, button[aria-label*="上传"], button[aria-label*="添加"], button[aria-label*="Upload"], button[aria-label*="Add"]'
+          ) ||
+          Array.from(composerRoot.querySelectorAll("button")).find((b) => {
+            if (b.closest("#glic-input-context-bar") || isSendButtonTarget(b)) return false;
+            const txt = (b.textContent || "").trim().toLowerCase();
+            return txt === "add" || txt === "add_2" || txt === "+" || txt === "attach_file";
+          });
+
+        if (plusBtn) {
+          plusBtn.click();
+          diag.push("plus_clicked");
+          await sleep(180);
+
+          if (!intercepted && !checkMounted()) {
+            // 检查刚创建出来的 <input type="file"> 或弹出的「上传文件 / Upload files」菜单项
+            const lazyInputs = Array.from(document.querySelectorAll('input[type="file"]'));
+            if (lazyInputs.length > 0) {
+              for (const li of lazyInputs) injectIntoFileInput(li);
+              diag.push(`lazy_inputs:${lazyInputs.length}`);
+            } else {
+              const menuItems = Array.from(
+                document.querySelectorAll(
+                  '.cdk-overlay-container button, .cdk-overlay-container [role="menuitem"], mat-menu button, [data-test-id*="local"], [data-test-id*="upload"]'
+                )
+              );
+              const uploadItem = menuItems.find((el) => {
+                const t = ((el.textContent || "") + " " + (el.getAttribute("aria-label") || "")).toLowerCase();
+                return (
+                  t.includes("上传文件") ||
+                  t.includes("本地") ||
+                  t.includes("设备") ||
+                  t.includes("upload file") ||
+                  t.includes("files")
+                );
+              });
+              if (uploadItem) {
+                uploadItem.click();
+                diag.push("upload_menuitem_clicked");
+              }
+            }
+          }
+
+          await sleep(320);
+          // 若弹出了遮罩菜单则礼貌关闭
+          const backdrop = document.querySelector(".cdk-overlay-backdrop");
+          if (backdrop) backdrop.click();
+        } else {
+          diag.push("no_plus_btn");
+        }
+      } catch (e) {
+        diag.push(`deferred_err:${e && e.message ? e.message : e}`);
+      } finally {
+        try {
+          pageWin.HTMLInputElement.prototype.click = origInputClick;
+        } catch (_) {}
+      }
+
+      if (checkMounted()) return { ok: true, channel: "deferred_uploader", diag: diag.join("|") };
+    }
+
+    return { ok: false, channel: "none", diag: diag.join("|") || "no_attachment_detected" };
+  }
+
+  async function waitUploadCompleteAndSendReady(maxWaitMs) {
+    // 先等 260ms 让 Angular 进入上传中状态，防止在第 0 帧误点尚未刷新的按钮
+    await sleep(260);
+    const start = Date.now();
+    const root = getComposerRoot();
+
+    while (Date.now() - start < maxWaitMs) {
+      tagContextFileCards();
+
+      const spinner =
+        root &&
+        root.querySelector(
+          'mat-progress-spinner, mat-spinner, [role="progressbar"], [aria-label*="上传中"], [aria-label*="Uploading"]'
+        );
+      const btn = findSendButton();
+      if (!spinner && isButtonEnabled(btn)) {
+        await sleep(120);
+        const confirmBtn = findSendButton();
+        if (isButtonEnabled(confirmBtn)) {
+          return { ok: true, btn: confirmBtn };
+        }
+      }
+      await sleep(130);
+    }
+
+    const fallbackBtn = findSendButton();
+    return {
+      ok: isButtonEnabled(fallbackBtn),
+      btn: fallbackBtn
+    };
+  }
+
+  // ===== 5. 发送拦截主流程（含空上下文防呆阻断与同视频追问免重传） =====
+  function requestBeforeSendPackage(forceUpload) {
+    return new Promise((resolve) => {
+      if (!bgPort) connectBackground();
       if (!bgPort) {
-        resolve({ action: "PASS_THROUGH" });
+        resolve({ action: "GUARD_BLOCK", reason: "侧边栏扩展通信未就绪，请重试" });
         return;
       }
       const id = `bs_${Date.now()}_${reqSeq++}`;
       const timer = setTimeout(() => {
         pendingBeforeSend.delete(id);
-        resolve({ action: "PASS_THROUGH" });
+        resolve({ action: "GUARD_BLOCK", reason: "提取当前页面内容超时，已拦截空发送" });
       }, 4800);
       pendingBeforeSend.set(id, (data) => {
         clearTimeout(timer);
-        resolve(data || { action: "PASS_THROUGH" });
+        resolve(data || { action: "GUARD_BLOCK", reason: "未收到页面内容响应" });
       });
       try {
-        bgPort.postMessage({ type: "BEFORE_SEND", requestId: id, userText: userText || "" });
+        bgPort.postMessage({
+          type: "BEFORE_SEND",
+          requestId: id,
+          forceUpload: Boolean(forceUpload)
+        });
       } catch (_) {
         clearTimeout(timer);
         pendingBeforeSend.delete(id);
-        resolve({ action: "PASS_THROUGH" });
+        resolve({ action: "GUARD_BLOCK", reason: "扩展通道发送失败" });
       }
     });
   }
 
-  function triggerSyncFlash() {
-    syncFlashActive = true;
-    renderInlineContextBar();
-    if (syncFlashTimer) clearTimeout(syncFlashTimer);
-    syncFlashTimer = setTimeout(() => {
-      syncFlashActive = false;
-      renderInlineContextBar();
-    }, 2000);
-  }
+  function triggerRealSend(btn) {
+    const targetBtn = btn || findSendButton();
+    const editor = findEditor();
+    bypassNextSend = true;
+    if (isButtonEnabled(targetBtn)) {
+      targetBtn.click();
+    } else if (editor) {
+      editor.focus();
+      editor.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          code: "Enter",
+          keyCode: 13,
+          which: 13,
+          bubbles: true,
+          cancelable: true
+        })
+      );
+    }
+    setTimeout(() => {
+      bypassNextSend = false;
+    }, 350);
 
-  function notifyContextDispatched(pkg) {
-    triggerSyncFlash();
-    if (bgPort && pkg) {
-      try {
-        bgPort.postMessage({
-          type: "CONTEXT_SENT_ACK",
-          fingerprint: pkg.fingerprint || "",
-          currentTimeSec: typeof pkg.currentTimeSec === "number" ? pkg.currentTimeSec : -1
-        });
-      } catch (_) {}
+    // 发送后连续扫描几次 DOM，确保新生成的用户消息气泡里的附件卡片第一时间被隐藏
+    for (const delay of [80, 250, 600, 1200, 2200]) {
+      setTimeout(tagContextFileCards, delay);
     }
   }
 
-  // ===== 4. StreamGenerate 表单载荷解析与隐藏上下文拼接 =====
-  function isCandidateGenerateUrl(url) {
-    if (!url) return false;
-    const s = String(url);
-    if (s.includes("batchexecute") || s.includes("/log") || s.includes("cspreport")) {
-      return false;
-    }
-    return (
-      s.includes("StreamGenerate") ||
-      s.includes("BardFrontendService") ||
-      s.includes("assistant.lamda") ||
-      s.includes("BardChatUi")
-    );
-  }
+  async function handleSendInterception(clickedBtn) {
+    if (isIntercepting) return;
+    const editor = findEditor();
+    const userText = getEditorText(editor);
+    if (!userText) return;
 
-  function composeInjectedPrompt(origPrompt, hiddenContext) {
-    if (!hiddenContext) return origPrompt;
-    return `${origPrompt}\n\n${CTX_SENTINEL}${CTX_START_MARKER}\n${hiddenContext}\n${CTX_END_MARKER}${CTX_SENTINEL}`;
-  }
-
-  function findPromptSlotInInner(inner, draftHint) {
-    if (!Array.isArray(inner)) return null;
-    const hintNorm = normText(draftHint);
-
-    // 1. 标准 Gemini StreamGenerate 槽位：inner[0][0]
-    if (
-      Array.isArray(inner[0]) &&
-      typeof inner[0][0] === "string" &&
-      inner[0][0].trim().length > 0 &&
-      !inner[0][0].includes(CTX_START_MARKER)
-    ) {
-      return { holder: inner[0], index: 0, text: inner[0][0] };
-    }
-
-    // 2. 嵌套槽位兜底：inner[0][0][0]
-    if (
-      Array.isArray(inner[0]) &&
-      Array.isArray(inner[0][0]) &&
-      typeof inner[0][0][0] === "string" &&
-      inner[0][0][0].trim().length > 0 &&
-      !inner[0][0][0].includes(CTX_START_MARKER)
-    ) {
-      return { holder: inner[0][0], index: 0, text: inner[0][0][0] };
-    }
-
-    // 3. 基于刚刚在输入框捕获的真实草稿递归匹配（即使 Google 调整数组结构也能精准命中）
-    if (hintNorm) {
-      let found = null;
-      function walk(arr, depth) {
-        if (depth > 4 || !Array.isArray(arr) || found) return;
-        for (let i = 0; i < arr.length; i++) {
-          const v = arr[i];
-          if (typeof v === "string" && !v.includes(CTX_START_MARKER)) {
-            const vn = normText(v);
-            if (vn === hintNorm || (hintNorm.length >= 2 && vn.includes(hintNorm))) {
-              found = { holder: arr, index: i, text: v };
-              return;
-            }
-          } else if (Array.isArray(v)) {
-            walk(v, depth + 1);
-          }
-        }
-      }
-      walk(inner, 0);
-      if (found) return found;
-    }
-
-    return null;
-  }
-
-  function extractFormBodyString(body) {
-    if (!body) return "";
+    isIntercepting = true;
     try {
-      if (typeof body === "string") return body;
-      const tag = Object.prototype.toString.call(body);
-      if (tag.includes("URLSearchParams") || (typeof body.get === "function" && typeof body.toString === "function" && !tag.includes("FormData"))) {
-        const s = body.toString();
-        if (typeof s === "string" && s.includes("f.req=")) return s;
-      }
-      if (ArrayBuffer.isView(body) || tag.includes("ArrayBuffer") || typeof body.byteLength === "number") {
-        return new TextDecoder("utf-8").decode(body);
-      }
-    } catch (_) {}
-    return "";
-  }
+      // 若当前聊天窗口没有任何历史对话（新对话首问），强制上传 page_context.md，防止旧指纹误放行
+      const hasExistingTurns =
+        document.querySelectorAll("user-query, model-response, .user-query-container").length > 0;
+      const pkg = await requestBeforeSendPackage(!hasExistingTurns);
 
-  // 同步预检：仅当确认为包含用户提问文本的 StreamGenerate 请求时才返回非 null，其余请求 0 延迟原样放行
-  function inspectStreamGenerateForm(rawStr) {
-    if (!rawStr || !rawStr.includes("f.req=")) return null;
-    try {
-      const params = new URLSearchParams(rawStr);
-      const fReq = params.get("f.req");
-      if (!fReq) return null;
-      const outer = JSON.parse(fReq);
-      if (!Array.isArray(outer)) return null;
+      if (!pkg) {
+        emitGuardError("NULL_PKG", "无法读取当前页面上下文，已拦截发送");
+        return;
+      }
 
-      for (let outerIdx = 0; outerIdx < Math.min(outer.length, 3); outerIdx++) {
-        if (typeof outer[outerIdx] !== "string") continue;
-        let inner;
+      // 1. 同视频后续追问（且本轮会话已成功上传过 page_context.md）：直接秒发不重传
+      if (pkg.action === "PASS_THROUGH") {
+        console.info("[Glic] 同一页面/视频后续追问，复用已上传上下文直接发送");
+        triggerRealSend(clickedBtn);
+        return;
+      }
+
+      // 2. 防呆校验 A：页面抓取内容为空或被原生端阻断
+      if (pkg.action === "GUARD_BLOCK" || !pkg.markdownText || pkg.markdownText.trim().length < 24) {
+        emitGuardError(
+          "EMPTY_CONTEXT",
+          pkg.reason || "当前页抓取内容为空，已阻断空上下文发送（可等页面加载完再试，或点 ✕ 关闭分享直接发）"
+        );
+        return;
+      }
+
+      // 3. 挂载内存虚拟文件 page_context.md
+      setPillBanner("loading", "⏳ 正在同步当前页内容...", 0);
+      const mountRes = await mountVirtualContextFile(pkg.markdownText);
+      if (!mountRes.ok) {
+        // 防呆校验 B：附件挂载失败时绝不静默发裸文本出去
+        emitGuardError(
+          "MOUNT_FAILED",
+          `虚拟上下文挂载失败(${mountRes.diag})，已拦截发送以免空上下文提交`
+        );
+        return;
+      }
+
+      console.info(`[Glic] page_context.md 挂载成功 (通道: ${mountRes.channel}, 长度: ${pkg.markdownText.length})`);
+      const readyRes = await waitUploadCompleteAndSendReady(8000);
+      if (!readyRes.ok || !readyRes.btn) {
+        emitGuardError("UPLOAD_NOT_READY", "上下文文件仍在上传或发送按钮未就绪，请再点一次发送");
+        return;
+      }
+
+      // 4. 确认挂载并上传就绪：通知原生端记录指纹，触发真正发送
+      if (bgPort && pkg.fingerprint) {
         try {
-          inner = JSON.parse(outer[outerIdx]);
-        } catch (_) {
-          continue;
-        }
-        const slot = findPromptSlotInInner(inner, lastActiveUserDraft);
-        if (slot && slot.text) {
-          return {
-            outerIdx,
-            userPrompt: slot.text
-          };
-        }
+          bgPort.postMessage({
+            type: "ATTACH_SENT_ACK",
+            fingerprint: pkg.fingerprint
+          });
+        } catch (_) {}
       }
-    } catch (_) {}
-    return null;
-  }
-
-  function patchFormStringWithContext(rawStr, hiddenContext) {
-    if (!rawStr || !hiddenContext || !rawStr.includes("f.req=")) return null;
-    try {
-      const trailingAmp = rawStr.endsWith("&");
-      const params = new URLSearchParams(rawStr);
-      const fReq = params.get("f.req");
-      if (!fReq) return null;
-      const outer = JSON.parse(fReq);
-      if (!Array.isArray(outer)) return null;
-
-      for (let outerIdx = 0; outerIdx < Math.min(outer.length, 3); outerIdx++) {
-        if (typeof outer[outerIdx] !== "string") continue;
-        let inner;
-        try {
-          inner = JSON.parse(outer[outerIdx]);
-        } catch (_) {
-          continue;
-        }
-        const slot = findPromptSlotInInner(inner, lastActiveUserDraft);
-        if (slot && slot.text) {
-          slot.holder[slot.index] = composeInjectedPrompt(slot.text, hiddenContext);
-          outer[outerIdx] = JSON.stringify(inner);
-          params.set("f.req", JSON.stringify(outer));
-          const serialized = params.toString();
-          return trailingAmp && !serialized.endsWith("&") ? serialized + "&" : serialized;
-        }
-      }
-    } catch (_) {}
-    return null;
-  }
-
-  // ===== 5. 使用 Gecko 特权 wrappedJSObject + exportFunction 直接 Hook 主世界 XHR 与 fetch =====
-  function installMainWorldRpcHooks() {
-    const pageWin = window.wrappedJSObject;
-    if (!pageWin || typeof exportFunction !== "function") return;
-    if (pageWin.__glicRpcHookedV13) return;
-    try {
-      pageWin.__glicRpcHookedV13 = true;
-    } catch (_) {}
-
-    // 5A. Hook XMLHttpRequest.prototype (goog.net.XhrIo 主力通道)
-    try {
-      const xrayXhrOpen = window.XMLHttpRequest.prototype.open;
-      const xrayXhrSend = window.XMLHttpRequest.prototype.send;
-      const xrayXhrAbort = window.XMLHttpRequest.prototype.abort;
-      const pageXhrProto = pageWin.XMLHttpRequest && pageWin.XMLHttpRequest.prototype;
-      const xhrMetaMap = new WeakMap();
-
-      if (pageXhrProto) {
-        pageXhrProto.open = exportFunction(function (method, url) {
-          try {
-            const key = this.wrappedJSObject || this;
-            const urlStr =
-              typeof url === "string"
-                ? url
-                : url && url.href
-                ? String(url.href)
-                : String(url || "");
-            const isAsync = arguments.length < 3 ? true : Boolean(arguments[2]);
-            xhrMetaMap.set(key, {
-              method: String(method || "GET").toUpperCase(),
-              url: urlStr,
-              async: isAsync,
-              aborted: false
-            });
-          } catch (_) {}
-          return xrayXhrOpen.apply(this, arguments);
-        }, pageWin);
-
-        pageXhrProto.abort = exportFunction(function () {
-          try {
-            const key = this.wrappedJSObject || this;
-            const meta = xhrMetaMap.get(key);
-            if (meta) meta.aborted = true;
-          } catch (_) {}
-          return xrayXhrAbort.apply(this, arguments);
-        }, pageWin);
-
-        pageXhrProto.send = exportFunction(function (body) {
-          try {
-            if (contextState.shareEnabled) {
-              const self = this;
-              const key = self.wrappedJSObject || self;
-              const meta = xhrMetaMap.get(key);
-              if (meta && meta.method === "POST" && meta.async !== false && isCandidateGenerateUrl(meta.url)) {
-                const rawBodyStr = extractFormBodyString(body);
-                const info = rawBodyStr ? inspectStreamGenerateForm(rawBodyStr) : null;
-                if (info && info.userPrompt) {
-                  requestBeforeSendPackage(info.userPrompt)
-                    .then((pkg) => {
-                      if (meta.aborted) return;
-                      let finalBody = rawBodyStr;
-                      if (pkg && pkg.action === "INJECT_AND_SEND" && pkg.hiddenContext) {
-                        const patched = patchFormStringWithContext(rawBodyStr, pkg.hiddenContext);
-                        if (patched) {
-                          finalBody = patched;
-                          notifyContextDispatched(pkg);
-                        }
-                      }
-                      try {
-                        xrayXhrSend.call(self, finalBody);
-                      } catch (_) {}
-                    })
-                    .catch(() => {
-                      if (!meta.aborted) {
-                        try {
-                          xrayXhrSend.call(self, rawBodyStr);
-                        } catch (_) {}
-                      }
-                    });
-                  return;
-                }
-              }
-            }
-          } catch (_) {}
-          return xrayXhrSend.apply(this, arguments);
-        }, pageWin);
-      }
-    } catch (e) {
-      console.error("[Glic] XHR hook setup failed", e);
-    }
-
-    // 5B. Hook window.fetch（备用通道，所有跨区参数均解包为 pageWin 原生对象或基本类型，严格返回 pageWin.Promise）
-    try {
-      const origPageFetch = pageWin.fetch;
-      if (typeof origPageFetch === "function") {
-        const callOrigFetch = function (argCount, in0, in1) {
-          const r0 = in0 && in0.wrappedJSObject ? in0.wrappedJSObject : in0;
-          const r1 = in1 && in1.wrappedJSObject ? in1.wrappedJSObject : in1;
-          return argCount <= 1
-            ? origPageFetch.call(pageWin, r0)
-            : origPageFetch.call(pageWin, r0, r1);
-        };
-
-        const bridgePagePromise = function (pagePromise, resolve, reject) {
-          const onOk = exportFunction(function (res) {
-            resolve(res);
-          }, pageWin);
-          const onErr = exportFunction(function (err) {
-            reject(err);
-          }, pageWin);
-          pagePromise.then(onOk, onErr);
-        };
-
-        pageWin.fetch = exportFunction(function (input, init) {
-          const argCount = arguments.length;
-          try {
-            if (contextState.shareEnabled) {
-              const rawInput = input && input.wrappedJSObject ? input.wrappedJSObject : input;
-              const rawInit = init && init.wrappedJSObject ? init.wrappedJSObject : init;
-              const reqUrl =
-                typeof input === "string"
-                  ? input
-                  : input && input.url
-                  ? String(input.url)
-                  : "";
-              const method = String(
-                (init && init.method) ||
-                  (input && typeof input !== "string" && input.method) ||
-                  "GET"
-              ).toUpperCase();
-
-              if (method === "POST" && isCandidateGenerateUrl(reqUrl)) {
-                const rawBodyCandidate = rawInit && rawInit.body ? rawInit.body : init && init.body;
-                if (rawBodyCandidate) {
-                  const rawBodyStr = extractFormBodyString(rawBodyCandidate);
-                  const info = rawBodyStr ? inspectStreamGenerateForm(rawBodyStr) : null;
-                  if (info && info.userPrompt) {
-                    return new pageWin.Promise(
-                      exportFunction(function (resolve, reject) {
-                        requestBeforeSendPackage(info.userPrompt)
-                          .then((pkg) => {
-                            let finalBody = rawBodyStr;
-                            if (pkg && pkg.action === "INJECT_AND_SEND" && pkg.hiddenContext) {
-                              const patched = patchFormStringWithContext(rawBodyStr, pkg.hiddenContext);
-                              if (patched) {
-                                finalBody = patched;
-                                notifyContextDispatched(pkg);
-                              }
-                            }
-                            const nextInit = new pageWin.Object();
-                            if (rawInit) {
-                              pageWin.Object.assign(nextInit, rawInit);
-                            }
-                            nextInit.body = finalBody;
-                            bridgePagePromise(origPageFetch.call(pageWin, rawInput, nextInit), resolve, reject);
-                          })
-                          .catch(() => {
-                            bridgePagePromise(callOrigFetch(argCount, input, init), resolve, reject);
-                          });
-                      }, pageWin)
-                    );
-                  }
-                } else if (input && typeof input === "object" && typeof input.clone === "function") {
-                  return new pageWin.Promise(
-                    exportFunction(function (resolve, reject) {
-                      input
-                        .clone()
-                        .text()
-                        .then((rawBodyStr) => {
-                          const info = rawBodyStr ? inspectStreamGenerateForm(rawBodyStr) : null;
-                          if (!info || !info.userPrompt) {
-                            bridgePagePromise(callOrigFetch(argCount, input, init), resolve, reject);
-                            return;
-                          }
-                          requestBeforeSendPackage(info.userPrompt)
-                            .then((pkg) => {
-                              let finalBody = rawBodyStr;
-                              if (pkg && pkg.action === "INJECT_AND_SEND" && pkg.hiddenContext) {
-                                const patched = patchFormStringWithContext(rawBodyStr, pkg.hiddenContext);
-                                if (patched) {
-                                  finalBody = patched;
-                                  notifyContextDispatched(pkg);
-                                }
-                              }
-                              const reqOpts = cloneInto({ body: finalBody }, pageWin);
-                              const nextReq = new pageWin.Request(rawInput, reqOpts);
-                              bridgePagePromise(origPageFetch.call(pageWin, nextReq), resolve, reject);
-                            })
-                            .catch(() => {
-                              bridgePagePromise(callOrigFetch(argCount, input, init), resolve, reject);
-                            });
-                        })
-                        .catch(() => {
-                          bridgePagePromise(callOrigFetch(argCount, input, init), resolve, reject);
-                        });
-                    }, pageWin)
-                  );
-                }
-              }
-            }
-          } catch (_) {}
-          return callOrigFetch(argCount, input, init);
-        }, pageWin);
-      }
-    } catch (e) {
-      console.error("[Glic] fetch hook setup failed", e);
+      setPillBanner("ok", `✅ 已附带“${contextState.title || "当前页"}”`, 2400);
+      triggerRealSend(readyRes.btn);
+    } finally {
+      isIntercepting = false;
     }
   }
 
-  // ===== 6. 历史会话气泡净化器（刷新或打开历史记录时隐藏回显的隐藏上下文） =====
-  const HIDDEN_BLOCK_INLINE_RE = /\s*\u2063?\[GLIC_CTX_START\][\s\S]*?\[GLIC_CTX_END\]\u2063?/g;
+  // 拦截点击发送按钮
+  document.addEventListener(
+    "click",
+    (e) => {
+      if (bypassNextSend || !contextState.shareEnabled) return;
+      const btn = isSendButtonTarget(e.target);
+      if (!btn || !isButtonEnabled(btn)) return;
+      if (!getEditorText(findEditor())) return;
 
-  function sanitizeSingleQueryContainer(container) {
-    if (!container || container.dataset.glicSanitized === "1") return;
-    const raw = container.textContent || "";
-    if (!raw.includes(CTX_START_MARKER)) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      handleSendInterception(btn);
+    },
+    true
+  );
 
-    const lines = container.querySelectorAll("p, .query-text-line, div");
-    if (lines.length > 0) {
-      let hiding = false;
-      let firstHiddenEl = null;
-      for (let i = 0; i < lines.length; i++) {
-        const el = lines[i];
-        if (el.querySelector("p, .query-text-line")) continue;
-        const txt = el.textContent || "";
-        if (!hiding && txt.includes(CTX_START_MARKER)) {
-          if (txt.includes(CTX_END_MARKER)) {
-            const cleaned = txt.replace(HIDDEN_BLOCK_INLINE_RE, "").trim();
-            if (!cleaned) {
-              el.style.display = "none";
-            } else {
-              el.textContent = cleaned;
-            }
-          } else {
-            const idx = txt.indexOf(CTX_START_MARKER);
-            const before = txt.slice(0, idx).replace(/\u2063+$/, "").trim();
-            if (!before) {
-              el.style.display = "none";
-              if (!firstHiddenEl) firstHiddenEl = el;
-            } else {
-              el.textContent = before;
-            }
-            hiding = true;
-          }
-          continue;
-        }
-        if (hiding) {
-          if (txt.includes(CTX_END_MARKER)) {
-            const endIdx = txt.indexOf(CTX_END_MARKER) + CTX_END_MARKER.length;
-            const after = txt.slice(endIdx).replace(/^\u2063+/, "").trim();
-            if (!after) {
-              el.style.display = "none";
-            } else {
-              el.textContent = after;
-            }
-            hiding = false;
-          } else {
-            el.style.display = "none";
-          }
-        }
-      }
-      if (firstHiddenEl && firstHiddenEl.previousElementSibling) {
-        const prev = firstHiddenEl.previousElementSibling;
-        if (!(prev.textContent || "").trim()) {
-          prev.style.display = "none";
-        }
-      }
-      if (raw.includes(CTX_END_MARKER)) {
-        container.dataset.glicSanitized = "1";
-      }
-      return;
-    }
+  // 拦截回车发送
+  document.addEventListener(
+    "keydown",
+    (e) => {
+      if (bypassNextSend || !contextState.shareEnabled) return;
+      if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
+      const editor = findEditor();
+      if (!editor || (!editor.contains(e.target) && editor !== e.target)) return;
+      if (!getEditorText(editor)) return;
 
-    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
-    let node;
-    while ((node = walker.nextNode())) {
-      if (node.nodeValue && node.nodeValue.includes(CTX_START_MARKER)) {
-        const idx = node.nodeValue.indexOf(CTX_START_MARKER);
-        node.nodeValue = node.nodeValue
-          .replace(HIDDEN_BLOCK_INLINE_RE, "")
-          .slice(0, node.nodeValue.includes(CTX_END_MARKER) ? undefined : idx)
-          .replace(/\u2063+$/, "")
-          .trimEnd();
-      }
-    }
-    if (raw.includes(CTX_END_MARKER)) {
-      container.dataset.glicSanitized = "1";
-    }
-  }
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      handleSendInterception(null);
+    },
+    true
+  );
 
-  function sanitizeUserQueries() {
-    const queries = document.querySelectorAll(
-      'user-query, .query-text, [data-test-id="user-query"], .user-query-container'
-    );
-    for (let i = 0; i < queries.length; i++) {
-      sanitizeSingleQueryContainer(queries[i]);
-    }
-  }
-
-  // ===== 7. AI 回复 [MM:SS] / [HH:MM:SS] 及区间 [MM:SS - MM:SS] 时间轴胶囊与双向跳转 =====
+  // ===== 6. AI 回复 [MM:SS] / [HH:MM:SS] 及区间 [MM:SS - MM:SS] 时间轴胶囊与双向跳转 =====
   const SKIP_TS_TAGS = new Set([
     "CODE", "PRE", "SCRIPT", "STYLE", "TEXTAREA", "INPUT", "BUTTON", "A", "NOSCRIPT"
   ]);
@@ -841,7 +986,7 @@
 
   function linkifyResponseTimestamps() {
     if (isGeminiStreaming()) {
-      scheduleDomPass(900);
+      scheduleDomPass(850);
       return;
     }
     const responses = document.querySelectorAll(
@@ -876,7 +1021,7 @@
     true
   );
 
-  // ===== 8. 输入框上方「正在分享 + 添加参考页」胶囊栏 =====
+  // ===== 7. 输入框上方「正在分享 + 添加参考页」轻量胶囊栏 =====
   function notifyInlineMountStatus(mounted) {
     if (inlineCapsuleMounted === mounted) return;
     inlineCapsuleMounted = mounted;
@@ -931,29 +1076,33 @@
     bar.textContent = "";
 
     const mainChip = document.createElement("div");
-    mainChip.className =
-      "glic-ctx-chip" +
-      (contextState.shareEnabled ? "" : " paused") +
-      (syncFlashActive ? " synced" : "");
+    let chipClass = "glic-ctx-chip" + (contextState.shareEnabled ? "" : " paused");
+    if (pillBannerState) {
+      chipClass += ` status-${pillBannerState.kind}`;
+    }
+    mainChip.className = chipClass;
 
-    const iconSpan = document.createElement("span");
-    iconSpan.textContent = syncFlashActive
-      ? "✅"
-      : contextState.shareEnabled
-      ? contextState.isVideo
-        ? "📺"
-        : "🌐"
-      : "⏸";
-    mainChip.appendChild(iconSpan);
+    if (pillBannerState) {
+      const bannerSpan = document.createElement("span");
+      bannerSpan.className = "glic-ctx-label";
+      bannerSpan.textContent = pillBannerState.text;
+      mainChip.appendChild(bannerSpan);
+    } else {
+      const iconSpan = document.createElement("span");
+      iconSpan.textContent = contextState.shareEnabled
+        ? contextState.isVideo
+          ? "📺"
+          : "🌐"
+        : "⏸";
+      mainChip.appendChild(iconSpan);
 
-    const labelSpan = document.createElement("span");
-    labelSpan.className = "glic-ctx-label";
-    labelSpan.textContent = syncFlashActive
-      ? `已同步“${contextState.title || "当前页面"}”`
-      : contextState.shareEnabled
-      ? `正在分享“${contextState.title || "当前页面"}”`
-      : "已暂停分享当前页";
-    mainChip.appendChild(labelSpan);
+      const labelSpan = document.createElement("span");
+      labelSpan.className = "glic-ctx-label";
+      labelSpan.textContent = contextState.shareEnabled
+        ? `正在分享“${contextState.title || "当前页面"}”`
+        : "已暂停分享当前页";
+      mainChip.appendChild(labelSpan);
+    }
 
     const toggleBtn = document.createElement("button");
     toggleBtn.type = "button";
@@ -963,6 +1112,7 @@
     toggleBtn.addEventListener("click", (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
+      pillBannerState = null;
       if (bgPort) {
         try {
           bgPort.postMessage({ type: "TOGGLE_SHARE" });
@@ -1030,13 +1180,13 @@
     domPassTimer = setTimeout(() => {
       domPassTimer = null;
       try {
+        tagContextFileCards();
         if (!document.getElementById("glic-input-context-bar")) {
           renderInlineContextBar();
         }
-        sanitizeUserQueries();
         linkifyResponseTimestamps();
       } catch (_) {}
-    }, delayMs || 420);
+    }, delayMs || 220);
   }
 
   function startDomObservers() {
@@ -1046,11 +1196,14 @@
     }
     injectStyles();
     renderInlineContextBar();
+    tagContextFileCards();
     const obs = new MutationObserver(() => {
-      scheduleDomPass(420);
+      // 实时标记新出现的 page_context.md 卡片防止闪现，其余工作防抖执行
+      tagContextFileCards();
+      scheduleDomPass(320);
     });
-    obs.observe(document.body, { childList: true, subtree: true, characterData: true });
-    scheduleDomPass(600);
+    obs.observe(document.body, { childList: true, subtree: true });
+    scheduleDomPass(450);
   }
 
   function connectBackground() {
@@ -1087,7 +1240,6 @@
     }
   }
 
-  installMainWorldRpcHooks();
   injectStyles();
   connectBackground();
   startDomObservers();

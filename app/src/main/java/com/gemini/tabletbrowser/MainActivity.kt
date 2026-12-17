@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
@@ -16,8 +17,11 @@ import android.view.PixelCopy
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -25,10 +29,14 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import org.json.JSONObject
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
+import org.mozilla.geckoview.GeckoRuntimeSettings
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.GeckoView
@@ -41,20 +49,29 @@ class MainActivity : AppCompatActivity() {
         private var sharedRuntime: GeckoRuntime? = null
     }
 
+    private lateinit var rootContainer: LinearLayout
     private lateinit var mainWebView: WebView
     private lateinit var geminiGeckoView: GeckoView
     private lateinit var geminiSidebar: LinearLayout
+    private lateinit var sidebarDivider: View
     private lateinit var etUrl: EditText
     private lateinit var progressBar: ProgressBar
+    private lateinit var geminiProgressBar: ProgressBar
+    private lateinit var tvGeminiLoadHint: TextView
+    private lateinit var tvBadgeStatus: TextView
+    private lateinit var tvBadgeDomain: TextView
+    private lateinit var tvBadgeTitle: TextView
+    private lateinit var tvBadgeToggleShare: TextView
 
-    private lateinit var geckoSession: GeckoSession
+    private val videoContextManager = VideoContextManager()
+
+    private var geckoSession: GeckoSession? = null
     private var nativePort: WebExtension.Port? = null
-    private var isGeminiLoaded = false
+    private var isGeckoInitialized = false
+    private var shareEnabled = true
 
-    private var currentPageTitle = "哔哩哔哩 (゜-゜)つロ 干杯~-bilibili"
-    private var currentPageUrl = "https://www.bilibili.com"
-    private var lastPushedKey = ""
-    private var lastVideoId = ""
+    private var lastObservedUrl = ""
+    private var lastVideoIdentity = ""
 
     private val geminiUrl = "https://gemini.google.com/app"
     private val homeUrl = "https://www.bilibili.com"
@@ -62,10 +79,12 @@ class MainActivity : AppCompatActivity() {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val tabSyncRunnable = object : Runnable {
+    private var debounceProbeRunnable: Runnable? = null
+
+    private val spaWatcherRunnable = object : Runnable {
         override fun run() {
-            pollLeftTabMeta()
-            mainHandler.postDelayed(this, 1000L)
+            pollSpaUrlChange()
+            mainHandler.postDelayed(this, 850L)
         }
     }
 
@@ -74,15 +93,24 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        rootContainer = findViewById(R.id.rootContainer)
         mainWebView = findViewById(R.id.mainWebView)
         geminiGeckoView = findViewById(R.id.geminiGeckoView)
         geminiSidebar = findViewById(R.id.geminiSidebar)
+        sidebarDivider = findViewById(R.id.sidebarDivider)
         etUrl = findViewById(R.id.etUrl)
         progressBar = findViewById(R.id.progressBar)
+        geminiProgressBar = findViewById(R.id.geminiProgressBar)
+        tvGeminiLoadHint = findViewById(R.id.tvGeminiLoadHint)
+        tvBadgeStatus = findViewById(R.id.tvBadgeStatus)
+        tvBadgeDomain = findViewById(R.id.tvBadgeDomain)
+        tvBadgeTitle = findViewById(R.id.tvBadgeTitle)
+        tvBadgeToggleShare = findViewById(R.id.tvBadgeToggleShare)
 
+        applySafeStatusBarInsets()
         adjustSidebarWidth()
         setupLeftWebView()
-        setupRightGeckoView()
+        ensureGeckoRuntimeAndExtension()
 
         findViewById<Button>(R.id.btnBack).setOnClickListener {
             if (mainWebView.canGoBack()) mainWebView.goBack()
@@ -107,25 +135,50 @@ class MainActivity : AppCompatActivity() {
             toggleGeminiSidebar()
         }
         findViewById<Button>(R.id.btnCloseGemini).setOnClickListener {
-            geminiSidebar.visibility = View.GONE
+            setSidebarVisible(false)
         }
         findViewById<Button>(R.id.btnReloadGemini).setOnClickListener {
-            geckoSession.reload()
+            tvGeminiLoadHint.visibility = View.GONE
+            geckoSession?.reload() ?: openGeckoSessionWhenReady()
         }
         findViewById<Button>(R.id.btnNewChatGemini).setOnClickListener {
-            geckoSession.loadUri(geminiUrl)
+            tvGeminiLoadHint.visibility = View.GONE
+            geckoSession?.loadUri(geminiUrl) ?: openGeckoSessionWhenReady()
+        }
+        tvBadgeToggleShare.setOnClickListener {
+            shareEnabled = !shareEnabled
+            updateStatusBadgeUI(videoContextManager.currentState)
+            syncStateToExtension()
         }
 
+        updateStatusBadgeUI(videoContextManager.currentState)
         mainWebView.loadUrl(homeUrl)
-        mainHandler.postDelayed(tabSyncRunnable, 1200L)
+        mainHandler.postDelayed(spaWatcherRunnable, 1200L)
+    }
+
+    /**
+     * 彻底修复顶部工具栏与平板系统状态栏（电量/Wi-Fi/VPN/时间）重叠点不到的问题
+     */
+    private fun applySafeStatusBarInsets() {
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            // 额外留出 4dp 呼吸空间，让顶部地址栏和按钮彻底低于状态栏、极易点击
+            val extraTop = (4 * resources.displayMetrics.density).toInt()
+            view.setPadding(bars.left, bars.top + extraTop, bars.right, bars.bottom)
+            insets
+        }
+        ViewCompat.requestApplyInsets(rootContainer)
     }
 
     private fun adjustSidebarWidth() {
         val screenWidthPx = resources.displayMetrics.widthPixels
         val density = resources.displayMetrics.density
-        val minWidthPx = (320 * density).toInt()
-        val targetWidthPx = (screenWidthPx * 0.36f).toInt().coerceAtLeast(minWidthPx)
-            .coerceAtMost((screenWidthPx * 0.55f).toInt())
+        val minWidthPx = (330 * density).toInt()
+        val targetWidthPx = (screenWidthPx * 0.38f).toInt()
+            .coerceAtLeast(minWidthPx)
+            .coerceAtMost((screenWidthPx * 0.54f).toInt())
         val params = geminiSidebar.layoutParams
         params.width = targetWidthPx
         geminiSidebar.layoutParams = params
@@ -149,6 +202,20 @@ class MainActivity : AppCompatActivity() {
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(mainWebView, true)
 
+        // 注入原生回调桥，接收异步视频探测与 B 站官方 AI 字幕提取结果（严格携带 contextId）
+        mainWebView.addJavascriptInterface(object {
+            @JavascriptInterface
+            fun onProbeResult(contextId: Long, probeJson: String) {
+                mainHandler.post {
+                    val updated = videoContextManager.applyProbeResult(contextId, probeJson)
+                    if (updated != null) {
+                        updateStatusBadgeUI(updated)
+                        syncStateToExtension()
+                    }
+                }
+            }
+        }, "AndroidVideoBridge")
+
         mainWebView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val url = request?.url?.toString() ?: return false
@@ -158,21 +225,78 @@ class MainActivity : AppCompatActivity() {
                 return false
             }
 
-            override fun onPageFinished(view: WebView?, url: String?) {
-                super.onPageFinished(view, url)
-                onLeftTabChanged(view?.title, url)
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                if (!url.isNullOrEmpty()) {
+                    handleNavigationEvent(url, view?.title, forceNewContext = true)
+                }
             }
 
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                if (!url.isNullOrEmpty()) {
+                    handleNavigationEvent(url, view?.title, forceNewContext = false)
+                }
+            }
+
+            // 捕获 SPA（B站/YouTube）无刷新切换视频/分P时的 URL 变化
             override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                 super.doUpdateVisitedHistory(view, url, isReload)
-                onLeftTabChanged(view?.title, url)
+                if (!url.isNullOrEmpty()) {
+                    handleNavigationEvent(url, view?.title, forceNewContext = false)
+                }
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: WebResourceResponse?
+            ) {
+                super.onReceivedHttpError(view, request, errorResponse)
+                if (request?.isForMainFrame == true) {
+                    val code = errorResponse?.statusCode ?: 500
+                    if (code >= 400) {
+                        val st = videoContextManager.markHttpOrNetworkError(
+                            request.url?.toString().orEmpty(),
+                            code,
+                            errorResponse?.reasonPhrase ?: "HTTP Error"
+                        )
+                        updateStatusBadgeUI(st)
+                        syncStateToExtension()
+                    }
+                }
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                super.onReceivedError(view, request, error)
+                if (request?.isForMainFrame == true) {
+                    val desc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        error?.description?.toString() ?: "网络错误"
+                    } else {
+                        "网络错误"
+                    }
+                    val st = videoContextManager.markHttpOrNetworkError(
+                        request.url?.toString().orEmpty(),
+                        0,
+                        desc
+                    )
+                    updateStatusBadgeUI(st)
+                    syncStateToExtension()
+                }
             }
         }
 
         mainWebView.webChromeClient = object : WebChromeClient() {
             override fun onReceivedTitle(view: WebView?, title: String?) {
                 super.onReceivedTitle(view, title)
-                onLeftTabChanged(title, view?.url)
+                val url = view?.url
+                if (!url.isNullOrEmpty() && !title.isNullOrBlank()) {
+                    scheduleDebouncedProbe(videoContextManager.currentState.contextId)
+                }
             }
 
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -186,9 +310,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun setupRightGeckoView() {
-        val runtime = sharedRuntime ?: GeckoRuntime.create(applicationContext).also {
-            sharedRuntime = it
+    private fun ensureGeckoRuntimeAndExtension(): GeckoRuntime {
+        val runtime = sharedRuntime ?: run {
+            val runtimeSettings = GeckoRuntimeSettings.Builder()
+                .preferredColorScheme(GeckoRuntimeSettings.COLOR_SCHEME_LIGHT)
+                .javaScriptEnabled(true)
+                .build()
+            GeckoRuntime.create(applicationContext, runtimeSettings).also {
+                sharedRuntime = it
+            }
         }
 
         runtime.webExtensionController
@@ -204,12 +334,10 @@ class MainActivity : AppCompatActivity() {
                                 }
 
                                 override fun onDisconnect(port: WebExtension.Port) {
-                                    if (nativePort == port) {
-                                        nativePort = null
-                                    }
+                                    if (nativePort == port) nativePort = null
                                 }
                             })
-                            pushCurrentTabToGemini(force = true)
+                            syncStateToExtension()
                         }
                     }, "gemini_bridge")
                 },
@@ -217,22 +345,226 @@ class MainActivity : AppCompatActivity() {
                     Log.e("GeminiBridge", "Failed to load built-in extension", error)
                 }
             )
+        return runtime
+    }
+
+    private fun toggleGeminiSidebar() {
+        setSidebarVisible(geminiSidebar.visibility != View.VISIBLE)
+    }
+
+    /**
+     * 彻底修复 GeckoView 黑屏：
+     * 必须等侧边栏变为 VISIBLE 并完成 layout 拿到真实宽高之后，再 open + setSession + setActive(true) + loadUri！
+     */
+    private fun setSidebarVisible(visible: Boolean) {
+        if (visible) {
+            sidebarDivider.visibility = View.VISIBLE
+            geminiSidebar.visibility = View.VISIBLE
+            if (!isGeckoInitialized) {
+                tvGeminiLoadHint.text = "正在加载 Gemini，请稍候..."
+                tvGeminiLoadHint.visibility = View.VISIBLE
+                geminiGeckoView.post {
+                    openGeckoSessionWhenReady()
+                }
+            } else {
+                geckoSession?.setActive(true)
+                geminiGeckoView.requestLayout()
+            }
+            syncStateToExtension()
+        } else {
+            geckoSession?.setActive(false)
+            geminiSidebar.visibility = View.GONE
+            sidebarDivider.visibility = View.GONE
+        }
+    }
+
+    private fun openGeckoSessionWhenReady() {
+        if (isGeckoInitialized) return
+        val runtime = ensureGeckoRuntimeAndExtension()
 
         val sessionSettings = GeckoSessionSettings.Builder()
             .usePrivateMode(false)
             .userAgentMode(GeckoSessionSettings.USER_AGENT_MODE_MOBILE)
             .build()
 
-        geckoSession = GeckoSession(sessionSettings)
-        geckoSession.navigationDelegate = object : GeckoSession.NavigationDelegate {
+        val session = GeckoSession(sessionSettings)
+        session.navigationDelegate = object : GeckoSession.NavigationDelegate {
             override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession>? {
                 session.loadUri(uri)
                 return null
             }
         }
+        session.progressDelegate = object : GeckoSession.ProgressDelegate {
+            override fun onPageStart(session: GeckoSession, url: String) {
+                mainHandler.post {
+                    geminiProgressBar.visibility = View.VISIBLE
+                    geminiProgressBar.progress = 15
+                    tvGeminiLoadHint.visibility = View.GONE
+                }
+            }
 
-        geckoSession.open(runtime)
-        geminiGeckoView.setSession(geckoSession)
+            override fun onProgressChange(session: GeckoSession, progress: Int) {
+                mainHandler.post {
+                    if (progress < 100) {
+                        geminiProgressBar.visibility = View.VISIBLE
+                        geminiProgressBar.progress = progress
+                    } else {
+                        geminiProgressBar.visibility = View.GONE
+                    }
+                }
+            }
+
+            override fun onPageStop(session: GeckoSession, success: Boolean) {
+                mainHandler.post {
+                    geminiProgressBar.visibility = View.GONE
+                    if (!success) {
+                        tvGeminiLoadHint.text = "⚠️ 无法加载 Gemini，请检查平板网络/代理后点击右上角 ↻ 重试"
+                        tvGeminiLoadHint.visibility = View.VISIBLE
+                    } else {
+                        tvGeminiLoadHint.visibility = View.GONE
+                    }
+                }
+            }
+        }
+
+        geckoSession = session
+        isGeckoInitialized = true
+
+        geminiGeckoView.coverUntilFirstPaint(Color.WHITE)
+        session.open(runtime)
+        geminiGeckoView.setSession(session)
+        session.setActive(true)
+        session.loadUri(geminiUrl)
+    }
+
+    private fun loadInputUrl(raw: String) {
+        val text = raw.trim()
+        if (text.isEmpty()) return
+        val url = when {
+            text.startsWith("http://") || text.startsWith("https://") -> text
+            text.contains(".") && !text.contains(" ") -> "https://$text"
+            else -> "https://search.bilibili.com/all?keyword=${Uri.encode(text)}"
+        }
+        mainWebView.loadUrl(url)
+    }
+
+    private fun pollSpaUrlChange() {
+        val liveUrl = mainWebView.url
+        if (!liveUrl.isNullOrEmpty() && liveUrl != lastObservedUrl) {
+            handleNavigationEvent(liveUrl, mainWebView.title, forceNewContext = false)
+        }
+    }
+
+    /**
+     * 核心导航处理：
+     * 1. URL 变更时立即递增 contextId 清空旧视频缓存；
+     * 2. 若切换到全新视频，通知右侧 Gemini 自动开启新对话；
+     * 3. 400ms 防抖后执行视频状态校验与字幕/元数据多级提取。
+     */
+    private fun handleNavigationEvent(url: String, title: String?, forceNewContext: Boolean) {
+        val urlChanged = url != lastObservedUrl
+        if (!urlChanged && !forceNewContext) {
+            scheduleDebouncedProbe(videoContextManager.currentState.contextId)
+            return
+        }
+
+        lastObservedUrl = url
+        if (!etUrl.hasFocus() && etUrl.text.toString() != url) {
+            etUrl.setText(url)
+        }
+
+        val newState = videoContextManager.beginNewContext(url, title)
+        updateStatusBadgeUI(newState)
+        syncStateToExtension()
+
+        // 切换新视频时自动切回全新 Gemini 对话
+        val newVideoId = newState.videoIdentity
+        if (newVideoId.isNotEmpty() && newVideoId != lastVideoIdentity) {
+            val hadPrevious = lastVideoIdentity.isNotEmpty()
+            lastVideoIdentity = newVideoId
+            if (hadPrevious && isGeckoInitialized) {
+                notifyGeminiNewVideoChat(newState.contextId)
+            }
+        }
+
+        if (newState.status != VideoBindingStatus.UNREADABLE) {
+            scheduleDebouncedProbe(newState.contextId)
+        }
+    }
+
+    private fun scheduleDebouncedProbe(contextId: Long) {
+        debounceProbeRunnable?.let { mainHandler.removeCallbacks(it) }
+        val task = Runnable {
+            if (videoContextManager.currentState.contextId != contextId) return@Runnable
+            val js = videoContextManager.buildProbeAndExtractJs(contextId)
+            mainWebView.evaluateJavascript(js, null)
+        }
+        debounceProbeRunnable = task
+        // 400ms 防抖，防止切页瞬间重复探测
+        mainHandler.postDelayed(task, 400L)
+    }
+
+    private fun updateStatusBadgeUI(state: VideoContextState) {
+        if (!shareEnabled) {
+            tvBadgeStatus.text = "○ 视频分享已暂停"
+            tvBadgeStatus.setTextColor(Color.parseColor("#5F6368"))
+            tvBadgeDomain.text = state.domain
+            tvBadgeTitle.text = "当前为自由聊天模式（不会附带左侧视频）"
+            tvBadgeToggleShare.text = "恢复分享"
+            return
+        }
+
+        tvBadgeToggleShare.text = "分享已开 ✕"
+        tvBadgeDomain.text = state.domain.ifBlank { "未知站点" }
+
+        when (state.status) {
+            VideoBindingStatus.VALID_VIDEO -> {
+                val subTag = if (state.hasSubtitles) "（含字幕）" else ""
+                tvBadgeStatus.text = "● 已识别有效视频$subTag"
+                tvBadgeStatus.setTextColor(Color.parseColor("#137333"))
+                tvBadgeTitle.text = state.title
+            }
+            VideoBindingStatus.LOADING -> {
+                tvBadgeStatus.text = "◌ 识别视频中..."
+                tvBadgeStatus.setTextColor(Color.parseColor("#1967D2"))
+                tvBadgeTitle.text = state.title
+            }
+            VideoBindingStatus.NO_VIDEO -> {
+                tvBadgeStatus.text = "○ 未检测到有效视频"
+                tvBadgeStatus.setTextColor(Color.parseColor("#5F6368"))
+                tvBadgeTitle.text = state.title
+            }
+            VideoBindingStatus.UNREADABLE -> {
+                tvBadgeStatus.text = "✕ 视频无法读取"
+                tvBadgeStatus.setTextColor(Color.parseColor("#C5221F"))
+                tvBadgeTitle.text = state.reason
+            }
+        }
+    }
+
+    private fun syncStateToExtension() {
+        val port = nativePort ?: return
+        try {
+            port.postMessage(JSONObject().apply {
+                put("type", "SYNC_STATE")
+                put("shareEnabled", shareEnabled)
+                put("contextId", videoContextManager.currentState.contextId)
+            })
+        } catch (e: Exception) {
+            Log.e("GeminiBridge", "syncStateToExtension failed", e)
+        }
+    }
+
+    private fun notifyGeminiNewVideoChat(contextId: Long) {
+        val port = nativePort ?: return
+        try {
+            port.postMessage(JSONObject().apply {
+                put("type", "NEW_VIDEO_CHAT")
+                put("contextId", contextId)
+            })
+        } catch (e: Exception) {
+            Log.e("GeminiBridge", "notifyGeminiNewVideoChat failed", e)
+        }
     }
 
     private fun handleExtensionMessage(message: Any, port: WebExtension.Port) {
@@ -243,57 +575,93 @@ class MainActivity : AppCompatActivity() {
                 else -> JSONObject(message.toString())
             }
             when (json.optString("type")) {
-                "READY" -> pushCurrentTabToGemini(force = true)
-                "CAPTURE_PAGE" -> {
+                "READY" -> syncStateToExtension()
+                "CAPTURE_AND_VALIDATE" -> {
                     val reqId = json.optString("requestId")
+                    val expectedId = json.optLong("expectedContextId", -1L)
+                    val userQuestion = json.optString("userQuestion", "")
                     mainHandler.post {
-                        captureAndReplySnapshot(reqId, port)
+                        performValidatedCaptureAndReply(reqId, expectedId, userQuestion, port)
                     }
                 }
             }
         } catch (e: Exception) {
-            Log.e("GeminiBridge", "Error handling extension msg", e)
+            Log.e("GeminiBridge", "handleExtensionMessage error", e)
         }
     }
 
     /**
-     * 1:1 复刻桌面端 Chrome 原理：发问瞬间同时抓取左侧 B 站实时视频画面截图 + 结构化课程信息
+     * 发送问答前的最终严防校验 + 实时画面截屏 + 严格防幻觉提示词构建
      */
-    private fun captureAndReplySnapshot(requestId: String, port: WebExtension.Port) {
-        var imageDone = false
-        var textDone = false
-        var imageBase64 = ""
-        var contextText = ""
+    private fun performValidatedCaptureAndReply(
+        requestId: String,
+        expectedContextId: Long,
+        userQuestion: String,
+        port: WebExtension.Port
+    ) {
+        val liveUrl = mainWebView.url
+        val targetId = if (expectedContextId > 0) expectedContextId else videoContextManager.currentState.contextId
 
-        fun trySend() {
-            if (!imageDone || !textDone) return
-            try {
-                val reply = JSONObject().apply {
-                    put("type", "PAGE_SNAPSHOT")
-                    put("requestId", requestId)
-                    put("title", currentPageTitle)
-                    put("url", currentPageUrl)
-                    put("imageBase64", imageBase64)
-                    put("contextText", contextText)
+        // 1. 先做快速前置阻断（若页面本身已失效/无视频/URL不匹配，无需浪费时间截屏，直接阻断！）
+        val preCheck = videoContextManager.validateBeforeSend(targetId, liveUrl, hasCapturedFrame = true)
+        if (preCheck is SendValidationResult.Blocked) {
+            postBlocked(port, requestId, preCheck.userMessage)
+            return
+        }
+
+        // 2. 截取左侧实时视频画面（PixelCopy 硬件加速帧捕获）
+        captureLeftWebViewBase64 { b64 ->
+            // 3. 截屏完成后二次核验 contextId 与实际数据有效性，防切页滞后与无数据猜测
+            val finalCheck = videoContextManager.validateBeforeSend(
+                targetId,
+                mainWebView.url,
+                hasCapturedFrame = b64.isNotEmpty()
+            )
+            when (finalCheck) {
+                is SendValidationResult.Blocked -> {
+                    postBlocked(port, requestId, finalCheck.userMessage)
                 }
-                port.postMessage(reply)
-            } catch (e: Exception) {
-                Log.e("GeminiBridge", "Failed to post snapshot", e)
+                is SendValidationResult.Allowed -> {
+                    val state = finalCheck.state
+                    val promptWithImage = videoContextManager.buildConstrainedPrompt(
+                        state,
+                        userQuestion,
+                        imageAttached = true
+                    )
+                    val promptWithoutImage = videoContextManager.buildConstrainedPrompt(
+                        state,
+                        userQuestion,
+                        imageAttached = false
+                    )
+                    try {
+                        port.postMessage(JSONObject().apply {
+                            put("type", "VALIDATION_SNAPSHOT")
+                            put("requestId", requestId)
+                            put("status", "OK")
+                            put("contextId", state.contextId)
+                            put("imageBase64", b64)
+                            put("promptWithImage", promptWithImage)
+                            put("promptWithoutImage", promptWithoutImage)
+                            put("promptText", promptWithoutImage)
+                        })
+                    } catch (e: Exception) {
+                        Log.e("GeminiBridge", "Failed to post snapshot", e)
+                    }
+                }
             }
         }
+    }
 
-        // 1. 截取左侧主视图真实画面（含硬件加速播放中的 B 站视频画面、PPT、弹幕）
-        captureLeftWebViewBase64 { b64 ->
-            imageBase64 = b64
-            imageDone = true
-            trySend()
-        }
-
-        // 2. 提取左侧网页结构化上下文（标题、UP主、播放进度、简介、选集、可见字幕与正文）
-        extractLeftPageStructuredContext { ctx ->
-            contextText = ctx
-            textDone = true
-            trySend()
+    private fun postBlocked(port: WebExtension.Port, requestId: String, reason: String) {
+        try {
+            port.postMessage(JSONObject().apply {
+                put("type", "VALIDATION_SNAPSHOT")
+                put("requestId", requestId)
+                put("status", "BLOCKED")
+                put("reason", reason)
+            })
+        } catch (e: Exception) {
+            Log.e("GeminiBridge", "postBlocked failed", e)
         }
     }
 
@@ -307,7 +675,7 @@ class MainActivity : AppCompatActivity() {
 
         val rawBitmap = try {
             Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        } catch (e: Throwable) {
+        } catch (_: Throwable) {
             callback("")
             return
         }
@@ -335,7 +703,7 @@ class MainActivity : AppCompatActivity() {
                     scaled.recycle()
                     val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
                     mainHandler.post { callback(b64) }
-                } catch (e: Throwable) {
+                } catch (_: Throwable) {
                     mainHandler.post { callback("") }
                 }
             }.start()
@@ -359,7 +727,6 @@ class MainActivity : AppCompatActivity() {
                         if (copyResult == PixelCopy.SUCCESS) {
                             encodeAndFinish(rawBitmap, true)
                         } else {
-                            // 兜底 Canvas 绘制
                             try {
                                 mainWebView.draw(Canvas(rawBitmap))
                                 encodeAndFinish(rawBitmap, true)
@@ -388,214 +755,28 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun extractLeftPageStructuredContext(callback: (String) -> Unit) {
-        val js = """
-            (function() {
-                function clean(s) { return (s || '').replace(/\s+/g, ' ').trim(); }
-                function fmtTime(sec) {
-                    if (!isFinite(sec) || sec < 0) return '';
-                    var m = Math.floor(sec / 60);
-                    var s = Math.floor(sec % 60);
-                    return String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
-                }
-                var lines = [];
-                var titleEl = document.querySelector('h1.video-title, .video-title');
-                var title = clean(titleEl ? titleEl.innerText : document.title);
-                lines.push('标题：' + title);
-                lines.push('网址：' + location.href);
-
-                var video = document.querySelector('video');
-                if (video && isFinite(video.duration) && video.duration > 0) {
-                    lines.push('当前播放进度：' + fmtTime(video.currentTime) + ' / ' + fmtTime(video.duration));
-                }
-
-                var upEl = document.querySelector('.up-info-container, .up-detail');
-                if (upEl) lines.push('UP主信息：' + clean(upEl.innerText).slice(0, 140));
-
-                var statEl = document.querySelector('.video-info-detail, .video-data');
-                if (statEl) lines.push('视频数据：' + clean(statEl.innerText).slice(0, 140));
-
-                var descEl = document.querySelector('.basic-desc-info, #v_desc, .desc-info-text');
-                if (descEl) {
-                    var desc = clean(descEl.innerText);
-                    if (desc) lines.push('视频简介：' + desc.slice(0, 500));
-                }
-
-                var podEl = document.querySelector('.video-pod, .multi-page, #multi_page');
-                if (podEl) {
-                    lines.push('合集/分集列表：' + clean(podEl.innerText).slice(0, 600));
-                }
-
-                var subtitleEl = document.querySelector('.bpx-player-subtitle-panel-text, .subtitle-wrap');
-                if (subtitleEl) {
-                    var sub = clean(subtitleEl.innerText);
-                    if (sub) lines.push('当前画面字幕：' + sub.slice(0, 300));
-                }
-
-                var bodySnippet = clean(document.body ? document.body.innerText : '').slice(0, 1200);
-                if (bodySnippet) lines.push('页面文字摘录：' + bodySnippet);
-
-                return lines.join('\n');
-            })();
-        """.trimIndent()
-
-        mainWebView.evaluateJavascript(js) { raw ->
-            val fallback = "标题：$currentPageTitle\n网址：$currentPageUrl"
-            if (raw.isNullOrEmpty() || raw == "null") {
-                callback(fallback)
-                return@evaluateJavascript
-            }
-            try {
-                val text = JSONObject("{\"v\":$raw}").getString("v")
-                callback(text.ifBlank { fallback })
-            } catch (_: Exception) {
-                callback(fallback)
-            }
-        }
-    }
-
-    private fun toggleGeminiSidebar() {
-        if (geminiSidebar.visibility == View.VISIBLE) {
-            geminiSidebar.visibility = View.GONE
-        } else {
-            geminiSidebar.visibility = View.VISIBLE
-            if (!isGeminiLoaded) {
-                geckoSession.loadUri(geminiUrl)
-                isGeminiLoaded = true
-            }
-            pushCurrentTabToGemini(force = true)
-        }
-    }
-
-    private fun loadInputUrl(raw: String) {
-        val text = raw.trim()
-        if (text.isEmpty()) return
-        val url = when {
-            text.startsWith("http://") || text.startsWith("https://") -> text
-            text.contains(".") && !text.contains(" ") -> "https://$text"
-            else -> "https://search.bilibili.com/all?keyword=${Uri.encode(text)}"
-        }
-        mainWebView.loadUrl(url)
-    }
-
-    private fun pollLeftTabMeta() {
-        mainWebView.evaluateJavascript(
-            "(function(){return JSON.stringify({t:document.title||'',u:location.href||''});})();"
-        ) { raw ->
-            if (raw.isNullOrEmpty() || raw == "null") return@evaluateJavascript
-            try {
-                val jsonStr = JSONObject("{\"v\":$raw}").getString("v")
-                val obj = JSONObject(jsonStr)
-                val t = obj.optString("t")
-                val u = obj.optString("u")
-                if (u.startsWith("http://") || u.startsWith("https://")) {
-                    onLeftTabChanged(t, u)
-                }
-            } catch (_: Exception) {
-            }
-        }
-    }
-
-    private fun extractVideoIdentity(url: String): String {
-        return try {
-            val uri = Uri.parse(url)
-            if (uri.host?.contains("bilibili.com") == true && uri.path?.startsWith("/video/") == true) {
-                val p = uri.getQueryParameter("p") ?: "1"
-                "${uri.path}?p=$p"
-            } else {
-                ""
-            }
-        } catch (_: Exception) {
-            ""
-        }
-    }
-
-    private fun onLeftTabChanged(title: String?, rawUrl: String?) {
-        val validUrl = rawUrl?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
-        if (validUrl != null) {
-            val cleanUrl = getCleanShareUrl(validUrl)
-            currentPageUrl = cleanUrl
-            if (!etUrl.hasFocus() && etUrl.text.toString() != validUrl) {
-                etUrl.setText(validUrl)
-            }
-
-            // 切换到全新的 B 站视频/分 P 时，通知右侧 Gemini 若正处于旧对话中则自动开启新对话
-            val videoId = extractVideoIdentity(cleanUrl)
-            if (videoId.isNotEmpty() && videoId != lastVideoId) {
-                val hadPreviousVideo = lastVideoId.isNotEmpty()
-                lastVideoId = videoId
-                if (hadPreviousVideo && isGeminiLoaded) {
-                    notifyGeminiNewVideoChat()
-                }
-            }
-        }
-        if (!title.isNullOrBlank() && !title.startsWith("http")) {
-            currentPageTitle = title.trim()
-        }
-        pushCurrentTabToGemini(force = false)
-    }
-
-    private fun notifyGeminiNewVideoChat() {
-        val port = nativePort ?: return
-        try {
-            port.postMessage(JSONObject().apply {
-                put("type", "NEW_VIDEO_CHAT")
-                put("title", currentPageTitle)
-                put("url", currentPageUrl)
-            })
-        } catch (e: Exception) {
-            Log.e("GeminiBridge", "notifyGeminiNewVideoChat failed", e)
-        }
-    }
-
-    private fun getCleanShareUrl(rawUrl: String): String {
-        return try {
-            val uri = Uri.parse(rawUrl)
-            if (uri.host?.contains("bilibili.com") == true && uri.path?.startsWith("/video/") == true) {
-                val pParam = uri.getQueryParameter("p")
-                val base = "https://www.bilibili.com${uri.path}"
-                if (!pParam.isNullOrEmpty()) "$base?p=$pParam" else base
-            } else {
-                rawUrl
-            }
-        } catch (_: Exception) {
-            rawUrl
-        }
-    }
-
-    private fun pushCurrentTabToGemini(force: Boolean) {
-        val port = nativePort ?: return
-        val key = "$currentPageTitle||$currentPageUrl"
-        if (!force && key == lastPushedKey) return
-        lastPushedKey = key
-
-        try {
-            val payload = JSONObject().apply {
-                put("title", currentPageTitle)
-                put("url", currentPageUrl)
-            }
-            port.postMessage(payload)
-        } catch (e: Exception) {
-            Log.e("GeminiBridge", "postMessage failed", e)
-        }
-    }
-
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         adjustSidebarWidth()
+        ViewCompat.requestApplyInsets(rootContainer)
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        mainHandler.removeCallbacks(tabSyncRunnable)
-        geminiGeckoView.releaseSession()
-        geckoSession.close()
+        mainHandler.removeCallbacks(spaWatcherRunnable)
+        debounceProbeRunnable?.let { mainHandler.removeCallbacks(it) }
+        if (isGeckoInitialized) {
+            geminiGeckoView.releaseSession()
+            geckoSession?.close()
+            geckoSession = null
+            isGeckoInitialized = false
+        }
     }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (geminiSidebar.visibility == View.VISIBLE) {
-            geminiSidebar.visibility = View.GONE
+            setSidebarVisible(false)
         } else if (mainWebView.canGoBack()) {
             mainWebView.goBack()
         } else {

@@ -5,5 +5,7 @@
         <item name="colorOnPrimary">#FFFFFF</item>
         <item name="android:statusBarColor">#D3E3FD</item>
         <item name="android:windowLightStatusBar">true</item>
+        <!-- 防止 Android 15 (targetSdk 35) 强制 Edge-to-Edge 把顶部工具栏画到系统状态栏下方 -->
+        <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
     </style>
 </resources>

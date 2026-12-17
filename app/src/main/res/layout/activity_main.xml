@@ -5,78 +5,78 @@
     android:background="#FFFFFF"
     android:orientation="vertical">
 
-    <!-- 1:1 复刻桌面端 Chrome 顶部工具栏 -->
+    <!-- 1:1 复刻桌面端 Chrome 顶部紧凑工具栏 -->
     <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="50dp"
+        android:layout_height="46dp"
         android:background="#D3E3FD"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:paddingStart="6dp"
-        android:paddingEnd="10dp">
+        android:paddingStart="4dp"
+        android:paddingEnd="8dp">
 
         <Button
             android:id="@+id/btnBack"
             style="?android:attr/borderlessButtonStyle"
-            android:layout_width="38dp"
-            android:layout_height="38dp"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
             android:minWidth="0dp"
             android:padding="0dp"
             android:text="←"
             android:textColor="#444746"
-            android:textSize="18sp" />
+            android:textSize="17sp" />
 
         <Button
             android:id="@+id/btnForward"
             style="?android:attr/borderlessButtonStyle"
-            android:layout_width="38dp"
-            android:layout_height="38dp"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
             android:minWidth="0dp"
             android:padding="0dp"
             android:text="→"
             android:textColor="#444746"
-            android:textSize="18sp" />
+            android:textSize="17sp" />
 
         <Button
             android:id="@+id/btnReload"
             style="?android:attr/borderlessButtonStyle"
-            android:layout_width="38dp"
-            android:layout_height="38dp"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
             android:minWidth="0dp"
             android:padding="0dp"
             android:text="↻"
             android:textColor="#444746"
-            android:textSize="18sp" />
+            android:textSize="17sp" />
 
         <EditText
             android:id="@+id/etUrl"
             android:layout_width="0dp"
-            android:layout_height="36dp"
-            android:layout_marginStart="6dp"
-            android:layout_marginEnd="10dp"
+            android:layout_height="34dp"
+            android:layout_marginStart="4dp"
+            android:layout_marginEnd="8dp"
             android:layout_weight="1"
             android:background="@drawable/bg_url_bar"
             android:hint="搜索哔哩哔哩或输入网址..."
             android:imeOptions="actionGo"
             android:inputType="textUri"
-            android:paddingStart="16dp"
-            android:paddingEnd="16dp"
+            android:paddingStart="14dp"
+            android:paddingEnd="14dp"
             android:singleLine="true"
             android:textColor="#1F1F1F"
             android:textColorHint="#5F6368"
-            android:textSize="13.5sp" />
+            android:textSize="13sp" />
 
         <Button
             android:id="@+id/btnToggleGemini"
             android:layout_width="wrap_content"
-            android:layout_height="36dp"
+            android:layout_height="34dp"
             android:backgroundTint="#A8C7FA"
-            android:paddingStart="14dp"
-            android:paddingEnd="14dp"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
             android:text="✦ 问问 Gemini"
             android:textAllCaps="false"
             android:textColor="#041E49"
-            android:textSize="13sp"
+            android:textSize="12.5sp"
             android:textStyle="bold" />
     </LinearLayout>
 
@@ -85,7 +85,7 @@
         android:id="@+id/progressBar"
         style="?android:attr/progressBarStyleHorizontal"
         android:layout_width="match_parent"
-        android:layout_height="3dp"
+        android:layout_height="2dp"
         android:max="100"
         android:progressTint="#1A73E8"
         android:visibility="gone" />
@@ -114,14 +114,25 @@
             android:orientation="vertical"
             android:visibility="gone">
 
-            <!-- 左侧淡灰分隔线与极简顶栏（同截图右上角 ↻ ✕） -->
+            <!-- 极简顶栏（同桌面端截图右上角：新对话 + 刷新 + 关闭） -->
             <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="38dp"
-                android:background="#F8F9FA"
+                android:layout_height="34dp"
+                android:background="#F0F4F9"
                 android:gravity="center_vertical|end"
                 android:orientation="horizontal"
-                android:paddingEnd="6dp">
+                android:paddingEnd="4dp">
+
+                <Button
+                    android:id="@+id/btnNewChatGemini"
+                    style="?android:attr/borderlessButtonStyle"
+                    android:layout_width="34dp"
+                    android:layout_height="34dp"
+                    android:minWidth="0dp"
+                    android:padding="0dp"
+                    android:text="＋"
+                    android:textColor="#444746"
+                    android:textSize="16sp" />
 
                 <Button
                     android:id="@+id/btnReloadGemini"
@@ -131,8 +142,8 @@
                     android:minWidth="0dp"
                     android:padding="0dp"
                     android:text="↻"
-                    android:textColor="#5F6368"
-                    android:textSize="16sp" />
+                    android:textColor="#444746"
+                    android:textSize="15sp" />
 
                 <Button
                     android:id="@+id/btnCloseGemini"
@@ -142,8 +153,8 @@
                     android:minWidth="0dp"
                     android:padding="0dp"
                     android:text="✕"
-                    android:textColor="#5F6368"
-                    android:textSize="16sp" />
+                    android:textColor="#444746"
+                    android:textSize="15sp" />
             </LinearLayout>
 
             <!-- Mozilla GeckoView：100% 合法登录 Google 账号并用 Gemini 4 会员 -->

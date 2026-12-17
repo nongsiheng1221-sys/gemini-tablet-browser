@@ -11,12 +11,12 @@ android {
         applicationId = "com.gemini.tabletbrowser"
         minSdk = 24
         targetSdk = 35
-        versionCode = 5
-        versionName = "5.0"
+        versionCode = 6
+        versionName = "6.0"
 
         ndk {
-            // 仅打包安卓平板/手机主流 ARM 架构，减小 APK 体积并加快安装
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            // 仅打包现代安卓平板主流 64 位架构，APK 体积直接减半
+            abiFilters += listOf("arm64-v8a")
         }
     }
 

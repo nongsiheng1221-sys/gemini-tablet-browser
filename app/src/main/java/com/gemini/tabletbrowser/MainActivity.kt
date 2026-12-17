@@ -504,7 +504,7 @@ class MainActivity : AppCompatActivity() {
                 put("type", "SYNC_SHARE")
                 put("shareEnabled", shareEnabled)
             })
-        } catch (_) {}
+        } catch (_: Exception) {}
     }
 
     private fun notifyGeminiNewVideoChat() {
@@ -513,7 +513,7 @@ class MainActivity : AppCompatActivity() {
             port.postMessage(JSONObject().apply {
                 put("type", "NEW_VIDEO_CHAT")
             })
-        } catch (_) {}
+        } catch (_: Exception) {}
     }
 
     private fun handleExtensionMessage(message: Any, port: WebExtension.Port) {
@@ -655,7 +655,7 @@ class MainActivity : AppCompatActivity() {
                 put("requestId", requestId)
                 put("action", "PASS_THROUGH")
             })
-        } catch (_) {}
+        } catch (_: Exception) {}
     }
 
     private fun replyAttachAndSend(
@@ -678,7 +678,7 @@ class MainActivity : AppCompatActivity() {
                 put("imageBase64", imageBase64)
                 put("fingerprint", fingerprint)
             })
-        } catch (_) {}
+        } catch (_: Exception) {}
     }
 
     private fun captureLeftViewportBase64(callback: (String) -> Unit) {

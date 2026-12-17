@@ -154,6 +154,7 @@ class GeminiApiClient {
                             mainHandler.post { onError("读取流式响应失败：${e.message}") }
                         }
                     }
+                    Unit
                 }
             }
         })

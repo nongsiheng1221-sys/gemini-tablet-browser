@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "Chrome Glic Sidebar Bridge",
-  "version": "4.0.0",
-  "description": "Mirrors PC Chrome Ask Gemini (Glic): zero-attachment Main World RPC context injection, clean UI, clickable [MM:SS] video seeking, and inline reference tabs.",
+  "version": "5.0.0",
+  "description": "CSP-immune Gecko wrappedJSObject StreamGenerate RPC context injection, clean bubbles, [MM:SS] video seeking, and dark-mode adaptive inline reference bar.",
   "browser_specific_settings": {
     "gecko": {
       "id": "gemini-bridge@tablet.local"
@@ -12,9 +12,6 @@
     "nativeMessaging",
     "geckoViewAddons",
     "https://gemini.google.com/*"
-  ],
-  "web_accessible_resources": [
-    "page_bridge.js"
   ],
   "background": {
     "scripts": ["background.js"]

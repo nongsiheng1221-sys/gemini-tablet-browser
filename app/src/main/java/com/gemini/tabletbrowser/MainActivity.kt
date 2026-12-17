@@ -296,6 +296,9 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                if (newProgress in 25..85) {
+                    injectPageAgents()
+                }
                 if (newProgress < 100) {
                     progressBar.visibility = View.VISIBLE
                     progressBar.progress = newProgress
@@ -720,7 +723,7 @@ class MainActivity : AppCompatActivity() {
             mainHandler.removeCallbacks(timeoutRunnable)
             callback(result)
         }
-        mainHandler.postDelayed(timeoutRunnable, 3200L)
+        mainHandler.postDelayed(timeoutRunnable, 4200L)
 
         injectPageAgents()
         val callJs = "window.__GlicMediaUnderstanding && window.__GlicMediaUnderstanding.buildCombinedPackageAsync('$cbId');"

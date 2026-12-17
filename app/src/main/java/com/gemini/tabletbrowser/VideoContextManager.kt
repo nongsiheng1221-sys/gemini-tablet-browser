@@ -73,26 +73,48 @@ class VideoContextManager {
     }
 
     /**
-     * 整理为内存中的 video_context.md 附件内容
+     * 构造隐式注入到 Gemini API systemInstruction 的上下文（含当前网页/视频、播放进度、字幕与参考页）
      */
-    fun buildVideoContextMarkdown(state: VideoContextState): String {
+    fun buildSystemInstruction(
+        state: VideoContextState,
+        shareEnabled: Boolean,
+        extraReferences: List<VideoContextState>
+    ): String {
         val sb = StringBuilder()
-        sb.appendLine("# ${state.title}")
-        sb.appendLine()
-        sb.appendLine("- **站点**: ${state.domain}")
-        sb.appendLine("- **链接**: ${state.normalizedUrl.ifBlank { state.rawUrl }}")
-        if (state.videoDurationSec > 0) {
-            sb.appendLine("- **当前播放进度**: ${formatTime(state.videoCurrentTimeSec)} / ${formatTime(state.videoDurationSec)}")
+        sb.appendLine("你是一个集成在浏览器侧边栏中的智能助手（类似 Chrome 问问 Gemini）。")
+        if (!shareEnabled && extraReferences.isEmpty()) {
+            sb.appendLine("当前用户已关闭页面共享，请直接正常回答用户问题。")
+            return sb.toString()
         }
+
+        sb.appendLine("请严格依据以下当前浏览器上下文回答用户问题；若涉及视频具体片段，请统一使用 [MM:SS] 格式输出时间戳以便用户点击跳转。")
+        sb.appendLine("若已提取的内容不足以确认某个细节，请如实说明“当前页面/视频中未提及”，禁止编造。")
         sb.appendLine()
-        if (state.metadataText.isNotBlank()) {
-            sb.appendLine("## 视频元数据与简介")
-            sb.appendLine(state.metadataText)
+        if (shareEnabled) {
+            sb.appendLine("【当前活动页面】")
+            sb.appendLine("标题：${state.title}")
+            sb.appendLine("网址：${state.normalizedUrl.ifBlank { state.rawUrl }}")
+            if (state.videoDurationSec > 0) {
+                sb.appendLine("当前播放进度：${formatTime(state.videoCurrentTimeSec)} / ${formatTime(state.videoDurationSec)}")
+            }
+            if (state.metadataText.isNotBlank()) {
+                sb.appendLine("正文/简介：\n${state.metadataText}")
+            }
+            if (state.subtitleText.isNotBlank()) {
+                sb.appendLine("已捕获字幕：\n${state.subtitleText}")
+            }
+        }
+        if (extraReferences.isNotEmpty()) {
             sb.appendLine()
-        }
-        if (state.subtitleText.isNotBlank()) {
-            sb.appendLine("## 捕获到的字幕文本")
-            sb.appendLine(state.subtitleText)
+            sb.appendLine("【用户额外添加的参考标签页】")
+            extraReferences.forEachIndexed { idx, ref ->
+                sb.appendLine("${idx + 1}. ${ref.title} (${ref.normalizedUrl.ifBlank { ref.rawUrl }})")
+                if (ref.subtitleText.isNotBlank()) {
+                    sb.appendLine("字幕摘录：${ref.subtitleText.take(1500)}")
+                } else if (ref.metadataText.isNotBlank()) {
+                    sb.appendLine("正文摘录：${ref.metadataText.take(1200)}")
+                }
+            }
         }
         return sb.toString()
     }

@@ -11,13 +11,8 @@ android {
         applicationId = "com.gemini.tabletbrowser"
         minSdk = 24
         targetSdk = 35
-        versionCode = 8
-        versionName = "8.0"
-
-        ndk {
-            // 仅打包现代安卓平板主流 64 位架构，APK 体积直接减半
-            abiFilters += listOf("arm64-v8a")
-        }
+        versionCode = 9
+        versionName = "9.0"
     }
 
     buildTypes {
@@ -39,5 +34,7 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
-    implementation("org.mozilla.geckoview:geckoview:134.0.20250120135430")
+    implementation("androidx.recyclerview:recyclerview:1.3.2")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("io.noties.markwon:core:4.6.2")
 }

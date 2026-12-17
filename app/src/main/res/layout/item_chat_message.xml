@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:paddingTop="6dp"
+    android:paddingBottom="6dp">
+
+    <!-- 用户消息气泡（右对齐） -->
+    <LinearLayout
+        android:id="@+id/userBubbleContainer"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="end"
+        android:orientation="horizontal"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/tvUserMessage"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_url_bar"
+            android:backgroundTint="#E8F0FE"
+            android:maxWidth="300dp"
+            android:paddingStart="14dp"
+            android:paddingTop="9dp"
+            android:paddingEnd="14dp"
+            android:paddingBottom="9dp"
+            android:textColor="#1F1F1F"
+            android:textIsSelectable="true"
+            android:textSize="13.5sp" />
+    </LinearLayout>
+
+    <!-- AI 流式 Markdown 回复（左对齐，支持 [MM:SS] 点击跳转） -->
+    <LinearLayout
+        android:id="@+id/aiBubbleContainer"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="start"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/tvAiHeader"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="4dp"
+            android:text="✦ Gemini"
+            android:textColor="#1A73E8"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/tvAiMessage"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:lineSpacingExtra="3dp"
+            android:paddingStart="2dp"
+            android:paddingEnd="4dp"
+            android:textColor="#1F1F1F"
+            android:textIsSelectable="true"
+            android:textSize="13.5sp" />
+    </LinearLayout>
+</LinearLayout>

@@ -1,4 +1,4 @@
-// 运行在 gemini.google.com 主世界（Main World），绕开 Firefox Xray 限制，将实时页面截图作为图片附件无感投递给 Gemini 编辑器
+// 运行在 gemini.google.com 主世界（Main World），负责将内存中的 video_context.md 与 current_frame.png 静默挂载为输入附件
 (function () {
   "use strict";
 
@@ -21,28 +21,24 @@
     );
   }
 
-  function hasImagePreview() {
-    return Boolean(
-      document.querySelector('img[src^="blob:"]') ||
-        document.querySelector("uploader-file-preview") ||
-        document.querySelector(".file-preview") ||
-        document.querySelector('[data-test-id*="file-preview"]') ||
-        document.querySelector('button[aria-label*="移除"], button[aria-label*="Remove file"]')
-    );
+  function countPreviews() {
+    return document.querySelectorAll(
+      'img[src^="blob:"], uploader-file-preview, .file-preview, [data-test-id*="file-preview"], button[aria-label*="移除"], button[aria-label*="Remove file"]'
+    ).length;
   }
 
-  async function attachScreenshot(base64) {
-    if (!base64) return false;
-    const file = base64ToFile(base64, "bilibili_screen.jpg", "image/jpeg");
+  async function dispatchFilesToGemini(files) {
+    if (!files || files.length === 0) return false;
+    const beforeCount = countPreviews();
     const editor = findEditor();
     const dropHost =
       (editor && (editor.closest("input-container") || editor.closest(".input-area-container") || editor.parentElement)) ||
       document.body;
 
-    // 方式 1：构造 ClipboardEvent('paste') 派发到编辑器（Gemini 原生支持粘贴截图）
+    // 方式 1：构造 ClipboardEvent('paste') 静默粘贴文件
     try {
       const dt = new DataTransfer();
-      dt.items.add(file);
+      for (const f of files) dt.items.add(f);
       if (editor) editor.focus();
       const pasteEvt = new ClipboardEvent("paste", {
         bubbles: true,
@@ -52,13 +48,13 @@
       (editor || dropHost).dispatchEvent(pasteEvt);
     } catch (_) {}
 
-    await new Promise((r) => setTimeout(r, 220));
-    if (hasImagePreview()) return true;
+    await new Promise((r) => setTimeout(r, 260));
+    if (countPreviews() > beforeCount) return true;
 
-    // 方式 2：构造 DragEvent('drop') 拖放投递到输入区
+    // 方式 2：构造 DragEvent('drop') 模拟拖拽挂载
     try {
       const dt2 = new DataTransfer();
-      dt2.items.add(file);
+      for (const f of files) dt2.items.add(f);
       const dropEvt = new DragEvent("drop", {
         bubbles: true,
         cancelable: true,
@@ -67,29 +63,36 @@
       dropHost.dispatchEvent(dropEvt);
     } catch (_) {}
 
-    await new Promise((r) => setTimeout(r, 220));
-    if (hasImagePreview()) return true;
+    await new Promise((r) => setTimeout(r, 260));
+    if (countPreviews() > beforeCount) return true;
 
-    // 方式 3：查找页面隐藏的 <input type="file"> 直接填入文件
+    // 方式 3：直接填入隐藏 <input type="file">
     try {
       const fileInputs = Array.from(document.querySelectorAll('input[type="file"]'));
       for (const input of fileInputs) {
         const dt3 = new DataTransfer();
-        dt3.items.add(file);
+        for (const f of files) dt3.items.add(f);
         input.files = dt3.files;
         input.dispatchEvent(new Event("change", { bubbles: true }));
         input.dispatchEvent(new Event("input", { bubbles: true }));
       }
     } catch (_) {}
 
-    await new Promise((r) => setTimeout(r, 250));
-    return hasImagePreview();
+    await new Promise((r) => setTimeout(r, 280));
+    return countPreviews() > beforeCount;
   }
 
   window.addEventListener("message", async (event) => {
-    if (event.source !== window || !event.data || event.data.type !== "GTB_ATTACH_IMAGE") return;
-    const { requestId, imageBase64 } = event.data;
-    const ok = await attachScreenshot(imageBase64);
-    window.postMessage({ type: "GTB_ATTACH_IMAGE_RESULT", requestId, ok }, "*");
+    if (event.source !== window || !event.data || event.data.type !== "GTB_ATTACH_FILES") return;
+    const { requestId, markdownText, imageBase64 } = event.data;
+    const files = [];
+    if (markdownText) {
+      files.push(new File([markdownText], "video_context.md", { type: "text/markdown" }));
+    }
+    if (imageBase64) {
+      files.push(base64ToFile(imageBase64, "current_frame.png", "image/jpeg"));
+    }
+    const ok = await dispatchFilesToGemini(files);
+    window.postMessage({ type: "GTB_ATTACH_FILES_RESULT", requestId, ok }, "*");
   });
 })();

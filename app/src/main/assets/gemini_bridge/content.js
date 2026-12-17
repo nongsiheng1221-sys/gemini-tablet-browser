@@ -1,15 +1,34 @@
 (function () {
   "use strict";
 
-  // 状态已由侧边栏顶部原生 Android 状态徽章栏统一显示，此处不再往 Gemini 底部注入悬浮条，彻底杜绝“顶起输入框”问题
-  let shareEnabled = true;
-  let currentContextId = 0;
-  let bgPort = null;
-  let isProcessingSend = false;
-  let bypassNextSend = false;
-  let pendingRequests = new Map();
-  let pendingImageAttaches = new Map();
+  let pendingAttachResolvers = new Map();
   let reqSeq = 1;
+
+  // 1. 注入自定义 CSS：隐藏窄屏侧边栏多余的左侧边栏与宽边距，视觉 1:1 复刻桌面端侧边栏
+  function injectNarrowSidebarCss() {
+    if (document.getElementById("gtb-narrow-css")) return;
+    const style = document.createElement("style");
+    style.id = "gtb-narrow-css";
+    style.textContent = `
+      /* 窄屏侧边栏下隐藏多余的左侧历史导航栏，释放对话空间 */
+      @media (max-width: 680px) {
+        bard-sidenav,
+        mat-sidenav,
+        .sidenav-container > mat-sidenav {
+          display: none !important;
+          width: 0 !important;
+        }
+        .conversation-container,
+        .chat-history,
+        .input-area-container {
+          max-width: 100% !important;
+          padding-left: 8px !important;
+          padding-right: 8px !important;
+        }
+      }
+    `;
+    (document.head || document.documentElement).appendChild(style);
+  }
 
   function injectPageBridge() {
     if (document.getElementById("gtb-page-bridge-script")) return;
@@ -20,6 +39,17 @@
       (document.head || document.documentElement).appendChild(s);
     } catch (_) {}
   }
+
+  window.addEventListener("message", (event) => {
+    if (event.source !== window || !event.data) return;
+    if (event.data.type === "GTB_ATTACH_FILES_RESULT") {
+      const resolver = pendingAttachResolvers.get(event.data.requestId);
+      if (resolver) {
+        pendingAttachResolvers.delete(event.data.requestId);
+        resolver(Boolean(event.data.ok));
+      }
+    }
+  });
 
   function showToast(text, isError) {
     let el = document.getElementById("gtb-ephemeral-toast");
@@ -32,12 +62,11 @@
         "left:12px",
         "right:12px",
         "z-index:2147483647",
-        "padding:9px 14px",
-        "border-radius:12px",
-        "font-size:12.5px",
-        "line-height:1.45",
+        "padding:8px 12px",
+        "border-radius:10px",
+        "font-size:12px",
         "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif",
-        "box-shadow:0 4px 14px rgba(0,0,0,0.18)",
+        "box-shadow:0 3px 12px rgba(0,0,0,0.16)",
         "pointer-events:none",
         "transition:opacity 0.2s"
       ].join(";");
@@ -45,25 +74,13 @@
     }
     el.style.background = isError ? "#fce8e6" : "#e8f0fe";
     el.style.color = isError ? "#c5221f" : "#1967d2";
-    el.style.border = isError ? "1px solid #f6aea9" : "1px solid #d2e3fc";
     el.textContent = text;
     el.style.opacity = "1";
     clearTimeout(el._timer);
     el._timer = setTimeout(() => {
       el.style.opacity = "0";
-    }, isError ? 3600 : 1800);
+    }, 2200);
   }
-
-  window.addEventListener("message", (event) => {
-    if (event.source !== window || !event.data) return;
-    if (event.data.type === "GTB_ATTACH_IMAGE_RESULT") {
-      const resolver = pendingImageAttaches.get(event.data.requestId);
-      if (resolver) {
-        pendingImageAttaches.delete(event.data.requestId);
-        resolver(Boolean(event.data.ok));
-      }
-    }
-  });
 
   function findEditor() {
     return (
@@ -84,80 +101,45 @@
     );
   }
 
-  function getEditorText(editor) {
-    if (!editor) return "";
-    return editor.tagName === "TEXTAREA"
-      ? (editor.value || "").trim()
-      : (editor.innerText || editor.textContent || "").trim();
-  }
-
-  function setEditorText(editor, fullText) {
-    if (!editor) return;
+  function setShortPrompt(text) {
+    const editor = findEditor();
+    if (!editor || !text) return;
+    editor.focus();
     if (editor.tagName === "TEXTAREA") {
-      editor.value = fullText;
+      editor.value = text;
       editor.dispatchEvent(new Event("input", { bubbles: true }));
     } else {
       editor.innerHTML = "";
-      const lines = fullText.split("\n");
-      for (const line of lines) {
-        const p = document.createElement("p");
-        p.textContent = line || "\u200B";
-        editor.appendChild(p);
-      }
+      const p = document.createElement("p");
+      p.textContent = text;
+      editor.appendChild(p);
       editor.dispatchEvent(
         new InputEvent("input", { bubbles: true, cancelable: true, inputType: "insertText" })
       );
     }
   }
 
-  function requestValidationAndSnapshot(userQuestion) {
+  function attachFilesInMainWorld(markdownText, imageBase64) {
     return new Promise((resolve) => {
-      if (!bgPort) {
-        resolve({ status: "BLOCKED", reason: "正在连接宿主浏览器，请稍后再试。" });
-        return;
-      }
-      const id = `req_${Date.now()}_${reqSeq++}`;
-      const sentContextId = currentContextId;
-      const timer = setTimeout(() => {
-        pendingRequests.delete(id);
-        resolve({ status: "BLOCKED", reason: "读取当前视频超时，请重试。" });
-      }, 3800);
-      pendingRequests.set(id, (data) => {
-        clearTimeout(timer);
-        resolve(data);
-      });
-      try {
-        bgPort.postMessage({
-          type: "CAPTURE_AND_VALIDATE",
-          requestId: id,
-          expectedContextId: sentContextId,
-          userQuestion: userQuestion
-        });
-      } catch (_) {
-        clearTimeout(timer);
-        pendingRequests.delete(id);
-        resolve({ status: "BLOCKED", reason: "发送校验请求失败，请刷新侧边栏。" });
-      }
-    });
-  }
-
-  function requestAttachImage(imageBase64) {
-    return new Promise((resolve) => {
-      if (!imageBase64) {
-        resolve(false);
-        return;
-      }
       injectPageBridge();
-      const id = `img_${Date.now()}_${reqSeq++}`;
+      const id = `att_${Date.now()}_${reqSeq++}`;
       const timer = setTimeout(() => {
-        pendingImageAttaches.delete(id);
+        pendingAttachResolvers.delete(id);
         resolve(false);
-      }, 1600);
-      pendingImageAttaches.set(id, (ok) => {
+      }, 2200);
+      pendingAttachResolvers.set(id, (ok) => {
         clearTimeout(timer);
         resolve(ok);
       });
-      window.postMessage({ type: "GTB_ATTACH_IMAGE", requestId: id, imageBase64 }, "*");
+      window.postMessage(
+        {
+          type: "GTB_ATTACH_FILES",
+          requestId: id,
+          markdownText: markdownText || "",
+          imageBase64: imageBase64 || ""
+        },
+        "*"
+      );
     });
   }
 
@@ -173,114 +155,35 @@
     return findSendButton();
   }
 
-  async function handleInterceptedSend() {
-    if (isProcessingSend) return;
-    const editor = findEditor();
-    const userQuestion = getEditorText(editor);
-    if (!userQuestion) return;
+  // 静默挂载 video_context.md 与 current_frame.png，绝不把长字幕/提示词塞进聊天气泡
+  async function handleInjectContext(msg) {
+    showToast("📎 正在静默挂载视频上下文...", false);
+    const attached = await attachFilesInMainWorld(msg.markdownText, msg.imageBase64);
+    if (!attached) {
+      showToast("⚠️ 附件挂载未就绪，请先登录 Gemini 或点击输入框后重试", true);
+      return;
+    }
 
-    const startContextId = currentContextId;
-    isProcessingSend = true;
-    showToast("⏳ 正在校验当前视频并提取画面/字幕...", false);
-
-    try {
-      const res = await requestValidationAndSnapshot(userQuestion);
-
-      // 再次校验 contextId：若等待期间用户切到了新视频，直接丢弃过期请求！
-      if (currentContextId !== startContextId) {
-        showToast("已切换到新视频，旧视频提问已自动取消。", true);
-        return;
-      }
-
-      if (!res || res.status !== "OK") {
-        showToast("⚠️ " + ((res && res.reason) || "当前视频无法读取，已拦截发送。"), true);
-        return;
-      }
-
-      let imageAttached = false;
-      if (res.imageBase64) {
-        imageAttached = await requestAttachImage(res.imageBase64);
-      }
-
-      // 传图期间如果用户又切了新视频，立刻丢弃不发送
-      if (currentContextId !== startContextId) {
-        showToast("已切换到新视频，旧视频提问已自动取消。", true);
-        return;
-      }
-
-      const finalPrompt = imageAttached
-        ? res.promptWithImage || res.promptText
-        : res.promptWithoutImage || res.promptText;
-
-      setEditorText(editor, finalPrompt);
-
-      if (imageAttached) {
-        await new Promise((r) => setTimeout(r, 650));
-      } else {
-        await new Promise((r) => setTimeout(r, 100));
-      }
-
-      const sendBtn = await waitSendButtonReady(2000);
-      bypassNextSend = true;
+    if (msg.autoSend && msg.shortPrompt) {
+      setShortPrompt(msg.shortPrompt);
+      await new Promise((r) => setTimeout(r, 450));
+      const sendBtn = await waitSendButtonReady(2500);
       if (sendBtn) {
         sendBtn.click();
       }
-      setTimeout(() => {
-        bypassNextSend = false;
-      }, 300);
-    } finally {
-      isProcessingSend = false;
+    } else {
+      showToast("✅ 已挂载视频上下文附件，请直接输入问题发送", false);
     }
   }
 
-  document.addEventListener(
-    "click",
-    (e) => {
-      if (bypassNextSend || !shareEnabled) return;
-      const target = e.target;
-      if (!target || typeof target.closest !== "function") return;
-      const btn = target.closest(
-        'button.send-button, button[aria-label*="发送"], button[aria-label*="Send"], button[mattooltip*="发送"], button[mattooltip*="Send"]'
-      );
-      if (!btn || btn.disabled) return;
-      const editor = findEditor();
-      const text = getEditorText(editor);
-      if (!text || text.includes("【严格问答约束")) return;
-
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      handleInterceptedSend();
-    },
-    true
-  );
-
-  document.addEventListener(
-    "keydown",
-    (e) => {
-      if (bypassNextSend || !shareEnabled) return;
-      if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
-      const editor = findEditor();
-      if (!editor || (!editor.contains(e.target) && editor !== e.target)) return;
-      const text = getEditorText(editor);
-      if (!text || text.includes("【严格问答约束")) return;
-
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      handleInterceptedSend();
-    },
-    true
-  );
-
   function connectBackground() {
     try {
-      bgPort = browser.runtime.connect({ name: "gemini-content" });
-      bgPort.onMessage.addListener((msg) => {
+      const port = browser.runtime.connect({ name: "gemini-content" });
+      port.onMessage.addListener((msg) => {
         if (!msg) return;
-        if (msg.type === "SYNC_STATE") {
-          shareEnabled = Boolean(msg.shareEnabled);
-          currentContextId = Number(msg.contextId || 0);
+        if (msg.type === "INJECT_CONTEXT") {
+          handleInjectContext(msg);
         } else if (msg.type === "NEW_VIDEO_CHAT") {
-          currentContextId = Number(msg.contextId || currentContextId);
           if (/\/app\/[A-Za-z0-9_-]+/.test(location.pathname)) {
             const newChatBtn =
               document.querySelector('a[href="/app"]') ||
@@ -291,16 +194,9 @@
               location.href = "https://gemini.google.com/app";
             }
           }
-        } else if (msg.type === "VALIDATION_SNAPSHOT" && msg.requestId) {
-          const resolver = pendingRequests.get(msg.requestId);
-          if (resolver) {
-            pendingRequests.delete(msg.requestId);
-            resolver(msg);
-          }
         }
       });
-      bgPort.onDisconnect.addListener(() => {
-        bgPort = null;
+      port.onDisconnect.addListener(() => {
         setTimeout(connectBackground, 1200);
       });
     } catch (_) {
@@ -308,6 +204,7 @@
     }
   }
 
+  injectNarrowSidebarCss();
   injectPageBridge();
   connectBackground();
 })();

@@ -11,8 +11,8 @@ android {
         applicationId = "com.gemini.tabletbrowser"
         minSdk = 24
         targetSdk = 35
-        versionCode = 7
-        versionName = "7.0"
+        versionCode = 8
+        versionName = "8.0"
 
         ndk {
             // 仅打包现代安卓平板主流 64 位架构，APK 体积直接减半

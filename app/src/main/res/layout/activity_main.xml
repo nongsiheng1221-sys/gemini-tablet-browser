@@ -7,7 +7,7 @@
     android:fitsSystemWindows="true"
     android:orientation="vertical">
 
-    <!-- 1:1 复刻桌面端 Chrome 顶部工具栏（自动避让系统状态栏，高度舒适易点击） -->
+    <!-- 仿桌面端 Chrome 顶部工具栏 -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="52dp"
@@ -108,7 +108,7 @@
             android:layout_height="match_parent"
             android:layout_weight="1" />
 
-        <!-- 分隔细线（不给侧边栏加 elevation，避免 SurfaceView 黑屏） -->
+        <!-- 分隔细线 -->
         <View
             android:id="@+id/sidebarDivider"
             android:layout_width="1dp"
@@ -116,7 +116,7 @@
             android:background="#DADCE0"
             android:visibility="gone" />
 
-        <!-- 右侧：桌面端同款 Gemini 侧边栏 -->
+        <!-- 右侧：伪原生 Gemini 侧边栏 -->
         <LinearLayout
             android:id="@+id/geminiSidebar"
             android:layout_width="380dp"
@@ -125,10 +125,10 @@
             android:orientation="vertical"
             android:visibility="gone">
 
-            <!-- 侧边栏顶栏：新对话 + 刷新 + 关闭 -->
+            <!-- 侧边栏顶栏 -->
             <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="38dp"
+                android:layout_height="36dp"
                 android:background="#F8F9FA"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
@@ -139,7 +139,7 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="✦ Gemini 视频问答"
+                    android:text="✦ 问问 Gemini"
                     android:textColor="#1F1F1F"
                     android:textSize="13sp"
                     android:textStyle="bold" />
@@ -147,8 +147,8 @@
                 <Button
                     android:id="@+id/btnNewChatGemini"
                     style="?android:attr/borderlessButtonStyle"
-                    android:layout_width="36dp"
-                    android:layout_height="36dp"
+                    android:layout_width="34dp"
+                    android:layout_height="34dp"
                     android:minWidth="0dp"
                     android:padding="0dp"
                     android:text="＋"
@@ -158,8 +158,8 @@
                 <Button
                     android:id="@+id/btnReloadGemini"
                     style="?android:attr/borderlessButtonStyle"
-                    android:layout_width="36dp"
-                    android:layout_height="36dp"
+                    android:layout_width="34dp"
+                    android:layout_height="34dp"
                     android:minWidth="0dp"
                     android:padding="0dp"
                     android:text="↻"
@@ -169,8 +169,8 @@
                 <Button
                     android:id="@+id/btnCloseGemini"
                     style="?android:attr/borderlessButtonStyle"
-                    android:layout_width="36dp"
-                    android:layout_height="36dp"
+                    android:layout_width="34dp"
+                    android:layout_height="34dp"
                     android:minWidth="0dp"
                     android:padding="0dp"
                     android:text="✕"
@@ -178,18 +178,17 @@
                     android:textSize="15sp" />
             </LinearLayout>
 
-            <!-- 侧边栏顶部实时视频绑定状态徽章（绝不顶起或遮挡 Gemini 底部输入框） -->
+            <!-- 顶部“共享当前标签页”控制胶囊 + 快捷按钮 -->
             <LinearLayout
                 android:id="@+id/videoStatusBadgeBar"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:background="#F0F4F9"
-                android:gravity="center_vertical"
                 android:orientation="vertical"
-                android:paddingStart="12dp"
+                android:paddingStart="10dp"
                 android:paddingTop="6dp"
                 android:paddingEnd="10dp"
-                android:paddingBottom="6dp">
+                android:paddingBottom="8dp">
 
                 <LinearLayout
                     android:layout_width="match_parent"
@@ -201,46 +200,88 @@
                         android:id="@+id/tvBadgeStatus"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="● 检测中..."
-                        android:textColor="#137333"
-                        android:textSize="11.5sp"
+                        android:text="○ 未检测到视频"
+                        android:textColor="#5F6368"
+                        android:textSize="11sp"
                         android:textStyle="bold" />
 
                     <TextView
-                        android:id="@+id/tvBadgeDomain"
-                        android:layout_width="wrap_content"
+                        android:id="@+id/tvBadgeTitle"
+                        android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_marginStart="6dp"
-                        android:text="bilibili.com"
-                        android:textColor="#5F6368"
-                        android:textSize="11sp" />
-
-                    <View
-                        android:layout_width="0dp"
-                        android:layout_height="1dp"
-                        android:layout_weight="1" />
+                        android:layout_marginEnd="6dp"
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:singleLine="true"
+                        android:text="等待打开视频..."
+                        android:textColor="#1F1F1F"
+                        android:textSize="11.5sp" />
 
                     <TextView
                         android:id="@+id/tvBadgeToggleShare"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:paddingStart="6dp"
-                        android:paddingEnd="2dp"
-                        android:text="分享已开 ✕"
+                        android:background="#E8F0FE"
+                        android:paddingStart="8dp"
+                        android:paddingTop="2dp"
+                        android:paddingEnd="8dp"
+                        android:paddingBottom="2dp"
+                        android:text="共享本页: 开"
                         android:textColor="#0B57D0"
-                        android:textSize="11sp" />
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
                 </LinearLayout>
 
-                <TextView
-                    android:id="@+id/tvBadgeTitle"
+                <!-- 快捷动作栏：总结视频 / 解释当前画面 / 一键挂载上下文 -->
+                <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="2dp"
-                    android:ellipsize="end"
-                    android:singleLine="true"
-                    android:text="等待加载当前视频..."
-                    android:textColor="#1F1F1F"
-                    android:textSize="12sp" />
+                    android:layout_marginTop="6dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <Button
+                        android:id="@+id/btnQuickSummarize"
+                        android:layout_width="0dp"
+                        android:layout_height="30dp"
+                        android:layout_marginEnd="5dp"
+                        android:layout_weight="1"
+                        android:backgroundTint="#FFFFFF"
+                        android:minHeight="0dp"
+                        android:padding="0dp"
+                        android:text="📝 总结视频"
+                        android:textAllCaps="false"
+                        android:textColor="#1F1F1F"
+                        android:textSize="11.5sp" />
+
+                    <Button
+                        android:id="@+id/btnQuickExplainFrame"
+                        android:layout_width="0dp"
+                        android:layout_height="30dp"
+                        android:layout_marginEnd="5dp"
+                        android:layout_weight="1"
+                        android:backgroundTint="#FFFFFF"
+                        android:minHeight="0dp"
+                        android:padding="0dp"
+                        android:text="🖼️ 解释画面"
+                        android:textAllCaps="false"
+                        android:textColor="#1F1F1F"
+                        android:textSize="11.5sp" />
+
+                    <Button
+                        android:id="@+id/btnAttachContext"
+                        android:layout_width="0dp"
+                        android:layout_height="30dp"
+                        android:layout_weight="1"
+                        android:backgroundTint="#D3E3FD"
+                        android:minHeight="0dp"
+                        android:padding="0dp"
+                        android:text="📎 挂载上下文"
+                        android:textAllCaps="false"
+                        android:textColor="#041E49"
+                        android:textSize="11.5sp" />
+                </LinearLayout>
             </LinearLayout>
 
             <!-- Gemini 侧边栏加载进度条 -->
@@ -253,7 +294,6 @@
                 android:progressTint="#1A73E8"
                 android:visibility="gone" />
 
-            <!-- Gemini 网络/加载状态提示条（避免不明黑屏） -->
             <TextView
                 android:id="@+id/tvGeminiLoadHint"
                 android:layout_width="match_parent"
@@ -268,7 +308,6 @@
                 android:textSize="12sp"
                 android:visibility="gone" />
 
-            <!-- Mozilla GeckoView：延迟挂载 + 白色防闪屏 + 浅色主题 -->
             <org.mozilla.geckoview.GeckoView
                 android:id="@+id/geminiGeckoView"
                 android:layout_width="match_parent"

@@ -49,10 +49,118 @@ sealed class SendValidationResult {
 class VideoContextManager {
 
     private val idGenerator = AtomicLong(0L)
+    private val networkSubtitleCache = HashMap<String, String>()
 
     @Volatile
     var currentState: VideoContextState = createEmptyState(idGenerator.incrementAndGet(), "", VideoBindingStatus.NO_VIDEO, "等待打开网页")
         private set
+
+    fun cacheNetworkSubtitle(rawUrl: String, subtitleText: String) {
+        val norm = normalizeUrl(rawUrl)
+        if (norm.isBlank() || subtitleText.isBlank()) return
+        networkSubtitleCache[norm] = subtitleText.trim()
+        if (currentState.normalizedUrl == norm && currentState.subtitleText.isBlank()) {
+            currentState = currentState.copy(
+                hasSubtitles = true,
+                subtitleText = subtitleText.trim(),
+                reason = "已抓到字幕"
+            )
+        }
+    }
+
+    fun getCachedNetworkSubtitle(rawUrl: String): String {
+        return networkSubtitleCache[normalizeUrl(rawUrl)].orEmpty()
+    }
+
+    /**
+     * 整理为内存中的 video_context.md 附件内容
+     */
+    fun buildVideoContextMarkdown(state: VideoContextState): String {
+        val sb = StringBuilder()
+        sb.appendLine("# ${state.title}")
+        sb.appendLine()
+        sb.appendLine("- **站点**: ${state.domain}")
+        sb.appendLine("- **链接**: ${state.normalizedUrl.ifBlank { state.rawUrl }}")
+        if (state.videoDurationSec > 0) {
+            sb.appendLine("- **当前播放进度**: ${formatTime(state.videoCurrentTimeSec)} / ${formatTime(state.videoDurationSec)}")
+        }
+        sb.appendLine()
+        if (state.metadataText.isNotBlank()) {
+            sb.appendLine("## 视频元数据与简介")
+            sb.appendLine(state.metadataText)
+            sb.appendLine()
+        }
+        if (state.subtitleText.isNotBlank()) {
+            sb.appendLine("## 捕获到的字幕文本")
+            sb.appendLine(state.subtitleText)
+        }
+        return sb.toString()
+    }
+
+    /**
+     * 网络层字幕拦截脚本：Hook fetch 与 XMLHttpRequest，自动捕获 .vtt/.srt/.ass 与 B 站字幕 JSON
+     */
+    fun buildNetworkSubtitleHookJs(): String {
+        return """
+            (function() {
+                if (window.__gtbSubHooked) return;
+                window.__gtbSubHooked = true;
+                function isSubUrl(u) {
+                    if (!u) return false;
+                    var s = String(u).toLowerCase();
+                    return /\.(vtt|srt|ass)(\?|$)/.test(s) ||
+                           s.indexOf('aisubtitle.hdslb.com') !== -1 ||
+                           s.indexOf('/bfs/subtitle/') !== -1 ||
+                           s.indexOf('timedtext') !== -1;
+                }
+                function parseAndSend(rawText) {
+                    if (!rawText || rawText.length < 10) return;
+                    var out = rawText;
+                    try {
+                        if (rawText.trim().startsWith('{')) {
+                            var j = JSON.parse(rawText);
+                            if (j && Array.isArray(j.body)) {
+                                out = j.body.slice(0, 260).map(function(x) {
+                                    var m = Math.floor((x.from || 0) / 60);
+                                    var sec = Math.floor((x.from || 0) % 60);
+                                    return '[' + String(m).padStart(2,'0') + ':' + String(sec).padStart(2,'0') + '] ' + (x.content || '');
+                                }).join('\n');
+                            }
+                        }
+                    } catch (_) {}
+                    if (window.AndroidVideoBridge && typeof window.AndroidVideoBridge.onNetworkSubtitle === 'function') {
+                        window.AndroidVideoBridge.onNetworkSubtitle(location.href, out.slice(0, 6000));
+                    }
+                }
+                var origFetch = window.fetch;
+                if (origFetch) {
+                    window.fetch = function(input, init) {
+                        var url = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
+                        return origFetch.apply(this, arguments).then(function(resp) {
+                            if (isSubUrl(url) && resp && resp.clone) {
+                                resp.clone().text().then(parseAndSend).catch(function(){});
+                            }
+                            return resp;
+                        });
+                    };
+                }
+                var origOpen = XMLHttpRequest.prototype.open;
+                XMLHttpRequest.prototype.open = function(method, url) {
+                    this.__gtbUrl = url;
+                    return origOpen.apply(this, arguments);
+                };
+                var origSend = XMLHttpRequest.prototype.send;
+                XMLHttpRequest.prototype.send = function() {
+                    this.addEventListener('load', function() {
+                        if (isSubUrl(this.__gtbUrl) && typeof this.responseText === 'string') {
+                            parseAndSend(this.responseText);
+                        }
+                    });
+                    return origSend.apply(this, arguments);
+                };
+            })();
+        """.trimIndent()
+    }
 
     /**
      * 每次页面跳转、前进后退或 SPA 切视频时调用：

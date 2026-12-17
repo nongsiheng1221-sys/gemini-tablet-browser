@@ -59,9 +59,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var geminiProgressBar: ProgressBar
     private lateinit var tvGeminiLoadHint: TextView
     private lateinit var tvBadgeStatus: TextView
-    private lateinit var tvBadgeDomain: TextView
     private lateinit var tvBadgeTitle: TextView
     private lateinit var tvBadgeToggleShare: TextView
+    private lateinit var btnQuickSummarize: Button
+    private lateinit var btnQuickExplainFrame: Button
+    private lateinit var btnAttachContext: Button
 
     private val videoContextManager = VideoContextManager()
 
@@ -103,9 +105,11 @@ class MainActivity : AppCompatActivity() {
         geminiProgressBar = findViewById(R.id.geminiProgressBar)
         tvGeminiLoadHint = findViewById(R.id.tvGeminiLoadHint)
         tvBadgeStatus = findViewById(R.id.tvBadgeStatus)
-        tvBadgeDomain = findViewById(R.id.tvBadgeDomain)
         tvBadgeTitle = findViewById(R.id.tvBadgeTitle)
         tvBadgeToggleShare = findViewById(R.id.tvBadgeToggleShare)
+        btnQuickSummarize = findViewById(R.id.btnQuickSummarize)
+        btnQuickExplainFrame = findViewById(R.id.btnQuickExplainFrame)
+        btnAttachContext = findViewById(R.id.btnAttachContext)
 
         applySafeStatusBarInsets()
         adjustSidebarWidth()
@@ -148,7 +152,27 @@ class MainActivity : AppCompatActivity() {
         tvBadgeToggleShare.setOnClickListener {
             shareEnabled = !shareEnabled
             updateStatusBadgeUI(videoContextManager.currentState)
-            syncStateToExtension()
+        }
+        btnQuickSummarize.setOnClickListener {
+            triggerSilentInject(
+                includeFrame = !videoContextManager.currentState.hasSubtitles,
+                autoSend = true,
+                shortPrompt = "请帮我总结这节视频的核心内容和重点。"
+            )
+        }
+        btnQuickExplainFrame.setOnClickListener {
+            triggerSilentInject(
+                includeFrame = true,
+                autoSend = true,
+                shortPrompt = "请结合当前视频画面，解释这里正在讲什么内容。"
+            )
+        }
+        btnAttachContext.setOnClickListener {
+            triggerSilentInject(
+                includeFrame = !videoContextManager.currentState.hasSubtitles,
+                autoSend = false,
+                shortPrompt = ""
+            )
         }
 
         updateStatusBadgeUI(videoContextManager.currentState)
@@ -202,16 +226,27 @@ class MainActivity : AppCompatActivity() {
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(mainWebView, true)
 
-        // 注入原生回调桥，接收异步视频探测与 B 站官方 AI 字幕提取结果（严格携带 contextId）
+        // 注入原生回调桥，接收异步视频探测与网络层字幕捕获结果（严格携带 contextId）
         mainWebView.addJavascriptInterface(object {
             @JavascriptInterface
             fun onProbeResult(contextId: Long, probeJson: String) {
                 mainHandler.post {
                     val updated = videoContextManager.applyProbeResult(contextId, probeJson)
                     if (updated != null) {
-                        updateStatusBadgeUI(updated)
-                        syncStateToExtension()
+                        val cachedNetSub = videoContextManager.getCachedNetworkSubtitle(updated.rawUrl)
+                        if (cachedNetSub.isNotEmpty() && !updated.hasSubtitles) {
+                            videoContextManager.cacheNetworkSubtitle(updated.rawUrl, cachedNetSub)
+                        }
+                        updateStatusBadgeUI(videoContextManager.currentState)
                     }
+                }
+            }
+
+            @JavascriptInterface
+            fun onNetworkSubtitle(pageUrl: String, subtitleText: String) {
+                mainHandler.post {
+                    videoContextManager.cacheNetworkSubtitle(pageUrl, subtitleText)
+                    updateStatusBadgeUI(videoContextManager.currentState)
                 }
             }
         }, "AndroidVideoBridge")
@@ -234,6 +269,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                mainWebView.evaluateJavascript(videoContextManager.buildNetworkSubtitleHookJs(), null)
                 if (!url.isNullOrEmpty()) {
                     handleNavigationEvent(url, view?.title, forceNewContext = false)
                 }
@@ -506,39 +542,81 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateStatusBadgeUI(state: VideoContextState) {
         if (!shareEnabled) {
-            tvBadgeStatus.text = "○ 视频分享已暂停"
+            tvBadgeStatus.text = "○ 共享已关闭"
             tvBadgeStatus.setTextColor(Color.parseColor("#5F6368"))
-            tvBadgeDomain.text = state.domain
-            tvBadgeTitle.text = "当前为自由聊天模式（不会附带左侧视频）"
-            tvBadgeToggleShare.text = "恢复分享"
+            tvBadgeTitle.text = state.title
+            tvBadgeToggleShare.text = "共享本页: 关"
             return
         }
 
-        tvBadgeToggleShare.text = "分享已开 ✕"
-        tvBadgeDomain.text = state.domain.ifBlank { "未知站点" }
+        tvBadgeToggleShare.text = "共享本页: 开"
+        tvBadgeTitle.text = state.title
 
         when (state.status) {
             VideoBindingStatus.VALID_VIDEO -> {
-                val subTag = if (state.hasSubtitles) "（含字幕）" else ""
-                tvBadgeStatus.text = "● 已识别有效视频$subTag"
-                tvBadgeStatus.setTextColor(Color.parseColor("#137333"))
-                tvBadgeTitle.text = state.title
+                if (state.hasSubtitles) {
+                    tvBadgeStatus.text = "● 已抓到字幕"
+                    tvBadgeStatus.setTextColor(Color.parseColor("#137333"))
+                } else {
+                    tvBadgeStatus.text = "◐ 仅画面模式"
+                    tvBadgeStatus.setTextColor(Color.parseColor("#1967D2"))
+                }
             }
             VideoBindingStatus.LOADING -> {
-                tvBadgeStatus.text = "◌ 识别视频中..."
+                tvBadgeStatus.text = "◌ 识别中..."
                 tvBadgeStatus.setTextColor(Color.parseColor("#1967D2"))
-                tvBadgeTitle.text = state.title
             }
             VideoBindingStatus.NO_VIDEO -> {
-                tvBadgeStatus.text = "○ 未检测到有效视频"
+                tvBadgeStatus.text = "○ 未检测到视频"
                 tvBadgeStatus.setTextColor(Color.parseColor("#5F6368"))
-                tvBadgeTitle.text = state.title
             }
             VideoBindingStatus.UNREADABLE -> {
                 tvBadgeStatus.text = "✕ 视频无法读取"
                 tvBadgeStatus.setTextColor(Color.parseColor("#C5221F"))
                 tvBadgeTitle.text = state.reason
             }
+        }
+    }
+
+    private fun triggerSilentInject(includeFrame: Boolean, autoSend: Boolean, shortPrompt: String) {
+        if (!shareEnabled) {
+            android.widget.Toast.makeText(this, "请先打开右上角【共享本页】开关", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        val port = nativePort
+        if (port == null) {
+            android.widget.Toast.makeText(this, "Gemini 侧边栏正在连接中，请稍候...", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        val state = videoContextManager.currentState
+        val mdText = videoContextManager.buildVideoContextMarkdown(state)
+
+        if (includeFrame) {
+            captureLeftWebViewBase64 { b64 ->
+                postInjectContext(port, mdText, b64, autoSend, shortPrompt)
+            }
+        } else {
+            postInjectContext(port, mdText, "", autoSend, shortPrompt)
+        }
+    }
+
+    private fun postInjectContext(
+        port: WebExtension.Port,
+        markdownText: String,
+        imageBase64: String,
+        autoSend: Boolean,
+        shortPrompt: String
+    ) {
+        try {
+            port.postMessage(JSONObject().apply {
+                put("type", "INJECT_CONTEXT")
+                put("markdownText", markdownText)
+                put("imageBase64", imageBase64)
+                put("autoSend", autoSend)
+                put("shortPrompt", shortPrompt)
+            })
+        } catch (e: Exception) {
+            Log.e("GeminiBridge", "postInjectContext failed", e)
         }
     }
 

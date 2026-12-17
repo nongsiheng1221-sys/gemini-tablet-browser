@@ -7,7 +7,7 @@
     android:fitsSystemWindows="true"
     android:orientation="vertical">
 
-    <!-- 仿桌面端 Chrome 顶部工具栏 -->
+    <!-- 仿桌面端 Chrome 顶部工具栏（自动避让系统状态栏） -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="52dp"
@@ -93,7 +93,7 @@
         android:progressTint="#1A73E8"
         android:visibility="gone" />
 
-    <!-- 主体左右真双栏：左侧视频网页 + 右侧原生自绘 Gemini 侧边栏 -->
+    <!-- 主体左右真双栏：左侧网页 + 右侧极简 Glic Gemini 会员侧边栏 -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="0dp"
@@ -115,53 +115,29 @@
             android:background="#DADCE0"
             android:visibility="gone" />
 
-        <!-- 右侧：原生自绘 Gemini 侧边栏 -->
+        <!-- 右侧：极简原生侧边栏（共用 gemini.google.com/app 会员，无 API Key / 无固定功能按钮） -->
         <LinearLayout
             android:id="@+id/geminiSidebar"
-            android:layout_width="390dp"
+            android:layout_width="380dp"
             android:layout_height="match_parent"
             android:background="#FFFFFF"
             android:orientation="vertical"
             android:visibility="gone">
 
-            <!-- 侧边栏顶栏：标题 + 模型切换 + 新对话 + 设置 + 关闭 -->
+            <!-- 极简右上角三按钮（新对话 / 刷新 / 关闭） -->
             <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="40dp"
+                android:layout_height="36dp"
                 android:background="#F8F9FA"
-                android:gravity="center_vertical"
+                android:gravity="center_vertical|end"
                 android:orientation="horizontal"
-                android:paddingStart="12dp"
                 android:paddingEnd="4dp">
-
-                <TextView
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:text="✦ 问问 Gemini"
-                    android:textColor="#1F1F1F"
-                    android:textSize="13.5sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/tvModelToggle"
-                    android:layout_width="wrap_content"
-                    android:layout_height="26dp"
-                    android:layout_marginEnd="4dp"
-                    android:background="@drawable/bg_url_bar"
-                    android:gravity="center"
-                    android:paddingStart="10dp"
-                    android:paddingEnd="10dp"
-                    android:text="Flash 快速 ▾"
-                    android:textColor="#0B57D0"
-                    android:textSize="11.5sp"
-                    android:textStyle="bold" />
 
                 <Button
                     android:id="@+id/btnNewChatGemini"
                     style="?android:attr/borderlessButtonStyle"
-                    android:layout_width="32dp"
-                    android:layout_height="32dp"
+                    android:layout_width="34dp"
+                    android:layout_height="34dp"
                     android:minWidth="0dp"
                     android:padding="0dp"
                     android:text="＋"
@@ -169,21 +145,21 @@
                     android:textSize="17sp" />
 
                 <Button
-                    android:id="@+id/btnSettingsGemini"
+                    android:id="@+id/btnReloadGemini"
                     style="?android:attr/borderlessButtonStyle"
-                    android:layout_width="32dp"
-                    android:layout_height="32dp"
+                    android:layout_width="34dp"
+                    android:layout_height="34dp"
                     android:minWidth="0dp"
                     android:padding="0dp"
-                    android:text="⚙"
+                    android:text="↻"
                     android:textColor="#444746"
                     android:textSize="15sp" />
 
                 <Button
                     android:id="@+id/btnCloseGemini"
                     style="?android:attr/borderlessButtonStyle"
-                    android:layout_width="32dp"
-                    android:layout_height="32dp"
+                    android:layout_width="34dp"
+                    android:layout_height="34dp"
                     android:minWidth="0dp"
                     android:padding="0dp"
                     android:text="✕"
@@ -191,221 +167,94 @@
                     android:textSize="15sp" />
             </LinearLayout>
 
-            <!-- API Key 设置面板（默认折叠，未配置时自动展开） -->
-            <LinearLayout
-                android:id="@+id/settingsPanel"
+            <!-- Gemini 侧边栏加载进度条 -->
+            <ProgressBar
+                android:id="@+id/geminiProgressBar"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="match_parent"
+                android:layout_height="2dp"
+                android:max="100"
+                android:progressTint="#1A73E8"
+                android:visibility="gone" />
+
+            <!-- 仅出错/首次连接时显示的轻量提示 -->
+            <TextView
+                android:id="@+id/tvGeminiLoadHint"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:background="#F8F9FA"
-                android:orientation="vertical"
-                android:padding="12dp"
-                android:visibility="gone">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="Gemini API Key（仅本地安全存储，不暴露给网页）"
-                    android:textColor="#444746"
-                    android:textSize="11.5sp"
-                    android:textStyle="bold" />
-
-                <EditText
-                    android:id="@+id/etApiKey"
-                    android:layout_width="match_parent"
-                    android:layout_height="36dp"
-                    android:layout_marginTop="6dp"
-                    android:background="@drawable/bg_url_bar"
-                    android:hint="粘贴 AIza... 开头的 Gemini API Key"
-                    android:inputType="textPassword"
-                    android:paddingStart="12dp"
-                    android:paddingEnd="12dp"
-                    android:singleLine="true"
-                    android:textColor="#1F1F1F"
-                    android:textSize="12.5sp" />
-
-                <Button
-                    android:id="@+id/btnSaveApiKey"
-                    android:layout_width="match_parent"
-                    android:layout_height="34dp"
-                    android:layout_marginTop="8dp"
-                    android:backgroundTint="#1A73E8"
-                    android:minHeight="0dp"
-                    android:padding="0dp"
-                    android:text="保存 API Key"
-                    android:textAllCaps="false"
-                    android:textColor="#FFFFFF"
-                    android:textSize="12.5sp" />
-            </LinearLayout>
-
-            <!-- 常驻“当前页面胶囊栏” -->
-            <LinearLayout
-                android:id="@+id/videoStatusBadgeBar"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:background="#F0F4F9"
-                android:orientation="vertical"
-                android:paddingStart="10dp"
+                android:background="#FEF7E0"
+                android:paddingStart="12dp"
                 android:paddingTop="6dp"
-                android:paddingEnd="10dp"
-                android:paddingBottom="8dp">
+                android:paddingEnd="12dp"
+                android:paddingBottom="6dp"
+                android:text="正在连接 Gemini，请稍候..."
+                android:textColor="#B06000"
+                android:textSize="12sp"
+                android:visibility="gone" />
 
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal">
-
-                    <TextView
-                        android:id="@+id/tvBadgeStatus"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="● 网页正文已就绪"
-                        android:textColor="#137333"
-                        android:textSize="11sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/tvBadgeTitle"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="6dp"
-                        android:layout_marginEnd="6dp"
-                        android:layout_weight="1"
-                        android:ellipsize="end"
-                        android:singleLine="true"
-                        android:text="哔哩哔哩"
-                        android:textColor="#1F1F1F"
-                        android:textSize="11.5sp" />
-
-                    <TextView
-                        android:id="@+id/tvBadgeToggleShare"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:background="#E8F0FE"
-                        android:paddingStart="8dp"
-                        android:paddingTop="2dp"
-                        android:paddingEnd="8dp"
-                        android:paddingBottom="2dp"
-                        android:text="共享当前页: 开"
-                        android:textColor="#0B57D0"
-                        android:textSize="11sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
-
-                <!-- 快捷按钮：总结本页/视频、解释当前画面、添加参考页 -->
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal">
-
-                    <Button
-                        android:id="@+id/btnQuickSummarize"
-                        android:layout_width="0dp"
-                        android:layout_height="30dp"
-                        android:layout_marginEnd="5dp"
-                        android:layout_weight="1"
-                        android:backgroundTint="#FFFFFF"
-                        android:minHeight="0dp"
-                        android:padding="0dp"
-                        android:text="📝 总结本页"
-                        android:textAllCaps="false"
-                        android:textColor="#1F1F1F"
-                        android:textSize="11.5sp" />
-
-                    <Button
-                        android:id="@+id/btnQuickExplainFrame"
-                        android:layout_width="0dp"
-                        android:layout_height="30dp"
-                        android:layout_marginEnd="5dp"
-                        android:layout_weight="1"
-                        android:backgroundTint="#FFFFFF"
-                        android:minHeight="0dp"
-                        android:padding="0dp"
-                        android:text="🖼️ 解释画面"
-                        android:textAllCaps="false"
-                        android:textColor="#1F1F1F"
-                        android:textSize="11.5sp" />
-
-                    <Button
-                        android:id="@+id/btnAddRefPage"
-                        android:layout_width="0dp"
-                        android:layout_height="30dp"
-                        android:layout_weight="1"
-                        android:backgroundTint="#D3E3FD"
-                        android:minHeight="0dp"
-                        android:padding="0dp"
-                        android:text="＋ 参考页(0)"
-                        android:textAllCaps="false"
-                        android:textColor="#041E49"
-                        android:textSize="11.5sp" />
-                </LinearLayout>
-            </LinearLayout>
-
-            <!-- 原生流式聊天列表（仅显示干净的用户提问和 AI 回复） -->
-            <androidx.recyclerview.widget.RecyclerView
-                android:id="@+id/rvChat"
+            <!-- Mozilla GeckoView：持久化 Session 共用 Gemini 会员，延迟挂载防黑屏 -->
+            <org.mozilla.geckoview.GeckoView
+                android:id="@+id/geminiGeckoView"
                 android:layout_width="match_parent"
                 android:layout_height="0dp"
                 android:layout_weight="1"
-                android:clipToPadding="false"
-                android:paddingStart="12dp"
-                android:paddingTop="8dp"
-                android:paddingEnd="12dp"
-                android:paddingBottom="8dp" />
+                android:background="#FFFFFF" />
 
-            <!-- 底部大圆角胶囊输入框 -->
+            <!-- 唯一一条紧贴底部的原生共享状态胶囊：[图标] 正在分享“当前标题”标签页 ＋ ✕ -->
             <LinearLayout
+                android:id="@+id/bottomShareCapsule"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:background="#FFFFFF"
-                android:paddingStart="10dp"
-                android:paddingTop="6dp"
-                android:paddingEnd="10dp"
-                android:paddingBottom="10dp">
+                android:layout_height="38dp"
+                android:background="#F0F4F9"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="12dp"
+                android:paddingEnd="6dp">
 
-                <LinearLayout
-                    android:layout_width="match_parent"
+                <TextView
+                    android:id="@+id/tvShareIcon"
+                    android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:background="@drawable/bg_url_bar"
-                    android:backgroundTint="#F0F4F9"
-                    android:gravity="bottom"
-                    android:orientation="horizontal"
-                    android:paddingStart="14dp"
-                    android:paddingTop="4dp"
-                    android:paddingEnd="6dp"
-                    android:paddingBottom="4dp">
+                    android:text="📺"
+                    android:textSize="13sp" />
 
-                    <EditText
-                        android:id="@+id/etChatInput"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:background="@null"
-                        android:hint="问问 Gemini..."
-                        android:imeOptions="actionSend"
-                        android:inputType="textMultiLine"
-                        android:maxLines="4"
-                        android:minHeight="36dp"
-                        android:paddingTop="6dp"
-                        android:paddingBottom="6dp"
-                        android:textColor="#1F1F1F"
-                        android:textColorHint="#5F6368"
-                        android:textSize="13.5sp" />
+                <TextView
+                    android:id="@+id/tvShareCapsuleText"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="6dp"
+                    android:layout_marginEnd="4dp"
+                    android:layout_weight="1"
+                    android:ellipsize="end"
+                    android:singleLine="true"
+                    android:text="正在分享“哔哩哔哩”标签页"
+                    android:textColor="#1F1F1F"
+                    android:textSize="12sp" />
 
-                    <Button
-                        android:id="@+id/btnSendChat"
-                        android:layout_width="36dp"
-                        android:layout_height="36dp"
-                        android:backgroundTint="#1A73E8"
-                        android:minWidth="0dp"
-                        android:minHeight="0dp"
-                        android:padding="0dp"
-                        android:text="➤"
-                        android:textColor="#FFFFFF"
-                        android:textSize="14sp" />
-                </LinearLayout>
+                <!-- 预留多标签页上下文合并入口（点击收录当前页，长按清空） -->
+                <Button
+                    android:id="@+id/btnAddTabRef"
+                    style="?android:attr/borderlessButtonStyle"
+                    android:layout_width="30dp"
+                    android:layout_height="30dp"
+                    android:minWidth="0dp"
+                    android:minHeight="0dp"
+                    android:padding="0dp"
+                    android:text="＋"
+                    android:textColor="#0B57D0"
+                    android:textSize="15sp" />
+
+                <Button
+                    android:id="@+id/btnToggleShare"
+                    style="?android:attr/borderlessButtonStyle"
+                    android:layout_width="30dp"
+                    android:layout_height="30dp"
+                    android:minWidth="0dp"
+                    android:minHeight="0dp"
+                    android:padding="0dp"
+                    android:text="✕"
+                    android:textColor="#5F6368"
+                    android:textSize="13.5sp" />
             </LinearLayout>
         </LinearLayout>
     </LinearLayout>

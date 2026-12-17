@@ -1,15 +1,12 @@
-// 模块 2：复刻 Chrome Media Understanding（媒体播放理解引擎）
-// 零完整视频下载：优先捕获字幕轨/B站官方字幕与章节，兜底仅记录已播音频环形缓存，路由切换立即清缓存防串台
+// 模块 2：媒体播放理解与双向控制引擎（Media Understanding + Seek Controller）
+// 1. 彻底移除文件打包/音频录制，仅保留纯文本字幕、章节与播放进度追踪；
+// 2. 字幕超长时自动以当前播放进度为中心优先采样，避免长课程截断遗漏当前片段；
+// 3. 提供 seekTo(seconds) 双向控制接口，支持 Shadow DOM / 同源 iframe / B站播放器精准跳转并播放。
 (function () {
   "use strict";
-  if (window.__GlicMediaUnderstanding) return;
-
-  const MAX_AUDIO_CHUNKS = 48; // 15s * 48 = 最多保留最近 12 分钟已播音频，防爆内存
-  const AUDIO_SLICE_MS = 15000;
+  if (window.__GlicMediaUnderstanding && window.__GlicMediaUnderstanding.__v12) return;
 
   let state = createEmptyState();
-  let mediaRecorder = null;
-  let recordedEl = null;
   let lastVersionTimeBucket = -1;
   let biliFallbackFetchedForId = "";
 
@@ -24,10 +21,7 @@
       isPlaying: false,
       mediaVersion: 0,
       chapters: [], // [{ timeSec, label }]
-      subtitlesMap: new Map(), // key -> { timeSec, text }
-      audioChunks: [], // Blob[]
-      audioMime: "audio/webm",
-      audioStatus: "idle" // idle | recording | unsupported_or_drm
+      subtitlesMap: new Map() // key -> { timeSec, text }
     };
   }
 
@@ -37,8 +31,13 @@
 
   function fmtTime(sec) {
     if (!isFinite(sec) || sec < 0) return "00:00";
-    const m = Math.floor(sec / 60);
-    const s = Math.floor(sec % 60);
+    const total = Math.floor(sec);
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    if (h > 0) {
+      return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+    }
     return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
   }
 
@@ -60,20 +59,9 @@
     }
   }
 
-  function stopAudioRecorder() {
-    if (mediaRecorder) {
-      try {
-        if (mediaRecorder.state !== "inactive") mediaRecorder.stop();
-      } catch (_) {}
-      mediaRecorder = null;
-    }
-    recordedEl = null;
-  }
-
   function resetForNewRoute(newUrl) {
     const newKey = computeVideoKey(newUrl);
     if (newKey === state.videoKey) return;
-    stopAudioRecorder();
     state = createEmptyState();
     state.videoKey = newKey;
     state.url = newUrl;
@@ -91,7 +79,6 @@
     }
   }
 
-  // 解析 VTT / SRT 文本为带时间轴字幕
   function parseVttOrSrt(rawText) {
     if (!rawText) return;
     const lines = rawText.replace(/\r/g, "").split("\n");
@@ -111,7 +98,6 @@
     }
   }
 
-  // 解析 B 站字幕 JSON
   function parseBiliSubtitleJson(jsonObj) {
     if (!jsonObj || !Array.isArray(jsonObj.body)) return;
     for (let i = 0; i < jsonObj.body.length; i++) {
@@ -122,13 +108,11 @@
     }
   }
 
-  // 解析 B 站 x/player/wbi/v2 响应：提取章节 view_points 与官方字幕列表
   async function handleBiliPlayerPayload(payload) {
     try {
       const data = payload && payload.data ? payload.data : null;
       if (!data) return;
 
-      // 1. 提取章节 view_points
       if (Array.isArray(data.view_points) && data.view_points.length > 0) {
         const list = [];
         for (let i = 0; i < data.view_points.length; i++) {
@@ -143,7 +127,6 @@
         }
       }
 
-      // 2. 提取官方字幕列表并拉取中文/首条字幕 JSON
       const subs = data.subtitle && Array.isArray(data.subtitle.subtitles) ? data.subtitle.subtitles : [];
       if (subs.length > 0 && state.subtitlesMap.size === 0) {
         const picked = subs.find((x) => x.lan && String(x.lan).includes("zh")) || subs[0];
@@ -159,7 +142,6 @@
     } catch (_) {}
   }
 
-  // 若进入 B 站视频页时已错过了播放器初次请求，在播放时惰性补拉一次 x/player/wbi/v2
   async function lazyFetchBiliPlayerInfo() {
     if (!location.hostname.toLowerCase().includes("bilibili.com")) return;
     if (state.subtitlesMap.size > 0 && state.chapters.length > 0) return;
@@ -187,8 +169,10 @@
     } catch (_) {}
   }
 
-  // 轻量拦截 fetch / XHR 捕获 B 站 x/player/wbi/v2 与通用字幕请求
   function installNetworkHooks() {
+    if (window.__glicMediaNetHooked) return;
+    window.__glicMediaNetHooked = true;
+
     const handleResponseText = (url, text) => {
       if (!url || !text) return;
       const low = String(url).toLowerCase();
@@ -241,69 +225,63 @@
     };
   }
 
-  // 兜底源：无字幕且正在播放时，尝试低码率环形录制已播音频片段（DRM/跨域受限时优雅降级）
-  function tryStartPlayedAudioRingCapture(mediaEl) {
-    if (!mediaEl || state.subtitlesMap.size > 0) return;
-    if (recordedEl === mediaEl && mediaRecorder && mediaRecorder.state === "recording") return;
-    if (state.audioStatus === "unsupported_or_drm") return;
+  // 递归查找页面（含开放 Shadow DOM 与同源 iframe）中的所有 video / audio 元素
+  function collectAllMediaElements() {
+    const found = [];
+    const visited = new Set();
 
-    try {
-      // 检测 DRM 加密媒体，直接优雅降级不卡死
-      if (mediaEl.mediaKeys) {
-        state.audioStatus = "unsupported_or_drm";
-        return;
-      }
-      if (typeof MediaRecorder === "undefined") {
-        state.audioStatus = "unsupported_or_drm";
-        return;
-      }
-      const captureFn = mediaEl.captureStream || mediaEl.mozCaptureStream;
-      if (typeof captureFn !== "function") {
-        state.audioStatus = "unsupported_or_drm";
-        return;
-      }
-      const stream = captureFn.call(mediaEl);
-      const audioTracks = stream && stream.getAudioTracks ? stream.getAudioTracks() : [];
-      if (!audioTracks || audioTracks.length === 0) {
-        state.audioStatus = "unsupported_or_drm";
-        return;
-      }
-      const audioOnlyStream = new MediaStream(audioTracks);
-      const preferredMime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
-        ? "audio/webm;codecs=opus"
-        : (MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "");
-      if (!preferredMime) {
-        state.audioStatus = "unsupported_or_drm";
-        return;
-      }
-
-      stopAudioRecorder();
-      state.audioMime = preferredMime;
-      mediaRecorder = new MediaRecorder(audioOnlyStream, {
-        mimeType: preferredMime,
-        audioBitsPerSecond: 24000
-      });
-      recordedEl = mediaEl;
-      state.audioStatus = "recording";
-
-      mediaRecorder.ondataavailable = (ev) => {
-        if (ev && ev.data && ev.data.size > 0) {
-          state.audioChunks.push(ev.data);
-          if (state.audioChunks.length > MAX_AUDIO_CHUNKS) {
-            state.audioChunks.shift();
-          }
-          state.mediaVersion += 1;
+    function walkRoot(root) {
+      if (!root || visited.has(root)) return;
+      visited.add(root);
+      try {
+        const media = root.querySelectorAll ? root.querySelectorAll("video, audio") : [];
+        for (let i = 0; i < media.length; i++) {
+          found.push(media[i]);
         }
-      };
-      mediaRecorder.onerror = () => {
-        stopAudioRecorder();
-        state.audioStatus = "unsupported_or_drm";
-      };
-      mediaRecorder.start(AUDIO_SLICE_MS);
-    } catch (_) {
-      stopAudioRecorder();
-      state.audioStatus = "unsupported_or_drm";
+        const allEls = root.querySelectorAll ? root.querySelectorAll("*") : [];
+        for (let i = 0; i < allEls.length; i++) {
+          const el = allEls[i];
+          if (el.shadowRoot) {
+            walkRoot(el.shadowRoot);
+          }
+          if (el.tagName === "IFRAME") {
+            try {
+              if (el.contentDocument) walkRoot(el.contentDocument);
+            } catch (_) {}
+          }
+        }
+      } catch (_) {}
     }
+
+    walkRoot(document);
+    return found;
+  }
+
+  // 挑选当前最可能的主播放器（优先有有效时长、面积最大的可见 video）
+  function pickPrimaryMediaElement() {
+    const list = collectAllMediaElements();
+    if (list.length === 0) return null;
+    let best = list[0];
+    let bestScore = -1;
+
+    for (let i = 0; i < list.length; i++) {
+      const el = list[i];
+      let score = 0;
+      if (el.tagName === "VIDEO") score += 100;
+      if (isFinite(el.duration) && el.duration > 0) score += 200;
+      if (!el.paused && !el.ended) score += 150;
+      try {
+        const r = el.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) {
+          score += Math.min(500, Math.floor((r.width * r.height) / 1000));
+        }
+      } catch (_) {}
+      if (score > bestScore) {
+        bestScore = score;
+        best = el;
+      }
+    }
+    return best;
   }
 
   function bindMediaElement(el) {
@@ -329,7 +307,7 @@
             });
           }
           if (track.cues && track.cues.length > 0) {
-            for (let k = 0; k < track.cues.length && k < 500; k++) {
+            for (let k = 0; k < track.cues.length && k < 800; k++) {
               if (track.cues[k] && track.cues[k].text) {
                 addSubtitleEntry(track.cues[k].startTime || 0, track.cues[k].text);
               }
@@ -347,7 +325,6 @@
       state.duration = isFinite(el.duration) ? el.duration : 0;
       state.isPlaying = !el.paused && !el.ended;
 
-      // 每新播放 15 秒递增一次版本号，便于连续追问时增量同步新内容
       const bucket = Math.floor(state.currentTime / 15);
       if (state.isPlaying && bucket !== lastVersionTimeBucket) {
         lastVersionTimeBucket = bucket;
@@ -357,12 +334,6 @@
       if (state.isPlaying) {
         syncTracks();
         lazyFetchBiliPlayerInfo();
-        if (state.subtitlesMap.size === 0) {
-          tryStartPlayedAudioRingCapture(el);
-        } else {
-          // 一旦成功拿到字幕，立即停掉兜底音频录制节省资源
-          stopAudioRecorder();
-        }
       }
     };
 
@@ -373,7 +344,6 @@
     el.addEventListener("play", syncProgress);
     el.addEventListener("pause", () => {
       state.isPlaying = false;
-      stopAudioRecorder();
     });
     el.addEventListener("timeupdate", syncProgress);
     syncTracks();
@@ -381,14 +351,16 @@
 
   function scanMediaElements() {
     resetForNewRoute(location.href);
-    const list = document.querySelectorAll("video, audio");
+    const list = collectAllMediaElements();
     for (let i = 0; i < list.length; i++) {
       bindMediaElement(list[i]);
     }
   }
 
-  // SPA 路由监听防串台
   function hookSpaRouting() {
+    if (window.__glicSpaHooked) return;
+    window.__glicSpaHooked = true;
+
     const origPush = history.pushState;
     history.pushState = function () {
       const r = origPush.apply(this, arguments);
@@ -415,26 +387,100 @@
     });
   }
 
-  function blobToBase64(blob) {
-    return new Promise((resolve) => {
-      try {
-        const reader = new FileReader();
-        reader.onloadend = () => {
-          const res = typeof reader.result === "string" ? reader.result : "";
-          const idx = res.indexOf(",");
-          resolve(idx >= 0 ? res.slice(idx + 1) : "");
-        };
-        reader.onerror = () => resolve("");
-        reader.readAsDataURL(blob);
-      } catch (_) {
-        resolve("");
+  // 双向控制核心：跳转到指定秒数并自动播放
+  function seekTo(seconds) {
+    const rawSec = Number(seconds);
+    if (!isFinite(rawSec) || rawSec < 0) {
+      return { ok: false, reason: "invalid_time" };
+    }
+    const el = pickPrimaryMediaElement();
+    if (!el) {
+      return { ok: false, reason: "no_media" };
+    }
+
+    let target = rawSec;
+    if (isFinite(el.duration) && el.duration > 0) {
+      target = Math.max(0, Math.min(target, Math.max(0, el.duration - 0.5)));
+    }
+
+    try {
+      // 优先同步 B 站播放器实例（如存在）
+      if (window.player && typeof window.player.seek === "function") {
+        try {
+          window.player.seek(target);
+        } catch (_) {}
       }
-    });
+      el.currentTime = target;
+      const playPromise = el.play();
+      if (playPromise && typeof playPromise.catch === "function") {
+        playPromise.catch(() => {});
+      }
+      state.currentTime = target;
+      state.hasMedia = true;
+      return { ok: true, seconds: target, formatted: fmtTime(target) };
+    } catch (e) {
+      return { ok: false, reason: String(e) };
+    }
+  }
+
+  // 智能字幕裁剪：总长不超预算则全量输出；超长时优先保留当前播放点前后窗口 + 其余均匀抽样
+  function formatSubtitlesWithinBudget(maxChars) {
+    const sorted = Array.from(state.subtitlesMap.values()).sort((a, b) => a.timeSec - b.timeSec);
+    if (sorted.length === 0) return [];
+
+    const allLines = sorted.map((item) => `[${fmtTime(item.timeSec)}] ${item.text}`);
+    const totalLen = allLines.reduce((acc, l) => acc + l.length + 1, 0);
+    if (totalLen <= maxChars) return allLines;
+
+    const cur = state.currentTime || 0;
+    const windowStart = Math.max(0, cur - 600); // 当前时间前 10 分钟
+    const windowEnd = cur + 420; // 当前时间后 7 分钟
+    const picked = [];
+    let used = 0;
+
+    // 1. 先保证当前播放时间窗口内的完整字幕
+    const inWindowIdx = new Set();
+    for (let i = 0; i < sorted.length; i++) {
+      if (sorted[i].timeSec >= windowStart && sorted[i].timeSec <= windowEnd) {
+        inWindowIdx.add(i);
+      }
+    }
+
+    const windowBudget = Math.floor(maxChars * 0.72);
+    const selectedIndices = new Set();
+    for (const idx of inWindowIdx) {
+      const l = allLines[idx];
+      if (used + l.length + 1 > windowBudget) break;
+      selectedIndices.add(idx);
+      used += l.length + 1;
+    }
+
+    // 2. 剩余预算均匀抽样窗口外的字幕作为全局大纲
+    const outsideIndices = [];
+    for (let i = 0; i < sorted.length; i++) {
+      if (!selectedIndices.has(i)) outsideIndices.push(i);
+    }
+    if (outsideIndices.length > 0 && used < maxChars - 200) {
+      const step = Math.max(1, Math.ceil(outsideIndices.length / 80));
+      for (let k = 0; k < outsideIndices.length; k += step) {
+        const idx = outsideIndices[k];
+        const l = allLines[idx];
+        if (used + l.length + 1 > maxChars) break;
+        selectedIndices.add(idx);
+        used += l.length + 1;
+      }
+    }
+
+    const finalIndices = Array.from(selectedIndices).sort((a, b) => a - b);
+    for (let i = 0; i < finalIndices.length; i++) {
+      picked.push(allLines[finalIndices[i]]);
+    }
+    return picked;
   }
 
   function getLightStatus() {
     resetForNewRoute(location.href);
-    const v = document.querySelector("video, audio");
+    const v = pickPrimaryMediaElement();
     if (v) {
       bindMediaElement(v);
       state.hasMedia = true;
@@ -446,9 +492,13 @@
       url: location.href,
       title: clean(document.title),
       hasMedia: state.hasMedia,
-      mediaVersion: state.mediaVersion,
-      hasSubtitles: state.subtitlesMap.size > 0,
-      hasAudioBuffer: state.audioChunks.length > 0
+      currentTimeSec: Math.floor(state.currentTime || 0),
+      durationSec: Math.floor(state.duration || 0),
+      currentTimeFmt: fmtTime(state.currentTime || 0),
+      durationFmt: fmtTime(state.duration || 0),
+      subtitleCount: state.subtitlesMap.size,
+      chapterCount: state.chapters.length,
+      mediaVersion: state.mediaVersion
     };
   }
 
@@ -457,18 +507,35 @@
     scanMediaElements();
     await lazyFetchBiliPlayerInfo();
 
+    const v = pickPrimaryMediaElement();
+    if (v) {
+      state.hasMedia = true;
+      state.currentTime = isFinite(v.currentTime) ? v.currentTime : state.currentTime;
+      state.duration = isFinite(v.duration) ? v.duration : state.duration;
+    }
+
     // 1. 实时调用模块 1 Page Content Agent 抓取结构化页面语义快照
     const pageSnap =
       window.__GlicPageContentAgent && typeof window.__GlicPageContentAgent.captureSnapshot === "function"
         ? window.__GlicPageContentAgent.captureSnapshot()
-        : { title: clean(document.title), url: location.href, markdown: `# ${clean(document.title)}\nURL: ${location.href}` };
+        : {
+            title: clean(document.title),
+            url: location.href,
+            markdown: `# ${clean(document.title)}\nURL: ${location.href}`
+          };
+
+    const hasSubtitles = state.subtitlesMap.size > 0;
+    const pageBudget = hasSubtitles ? 8000 : 16000;
+    const trimmedPageMd = (pageSnap.markdown || "").slice(0, pageBudget);
 
     // 2. 合并模块 2 媒体状态、章节与时间轴字幕
     const mediaLines = [];
-    if (state.hasMedia || state.chapters.length > 0 || state.subtitlesMap.size > 0) {
-      mediaLines.push("\n## 媒体播放理解上下文（Media Understanding）");
+    if (state.hasMedia || state.chapters.length > 0 || hasSubtitles) {
+      mediaLines.push("\n## 当前媒体与视频播放状态");
       if (state.duration > 0) {
-        mediaLines.push(`- **当前播放进度**：[${fmtTime(state.currentTime)}] / [${fmtTime(state.duration)}]`);
+        mediaLines.push(`- 当前播放进度：[${fmtTime(state.currentTime)}] / [${fmtTime(state.duration)}]`);
+      } else if (state.hasMedia) {
+        mediaLines.push(`- 当前播放进度：[${fmtTime(state.currentTime)}]`);
       }
       if (state.chapters.length > 0) {
         mediaLines.push("\n### 视频章节目录");
@@ -476,40 +543,28 @@
           mediaLines.push(`- [${fmtTime(ch.timeSec)}] ${ch.label}`);
         }
       }
-      if (state.subtitlesMap.size > 0) {
-        mediaLines.push("\n### 已捕获时间轴字幕");
-        const sorted = Array.from(state.subtitlesMap.values()).sort((a, b) => a.timeSec - b.timeSec);
-        let len = 0;
-        for (const item of sorted) {
-          const line = `[${fmtTime(item.timeSec)}] ${item.text}`;
-          if (len + line.length > 16000) break;
-          mediaLines.push(line);
-          len += line.length + 1;
+      if (hasSubtitles) {
+        mediaLines.push("\n### 视频时间轴字幕");
+        const subLines = formatSubtitlesWithinBudget(14000);
+        for (const l of subLines) {
+          mediaLines.push(l);
         }
       }
-    }
-
-    // 3. 若无字幕但有已播音频环形缓存，导出音频 Base64（限制在 3MB 内防止传图/传音频卡顿）
-    let audioBase64 = "";
-    if (state.subtitlesMap.size === 0 && state.audioChunks.length > 0) {
-      try {
-        const merged = new Blob(state.audioChunks, { type: state.audioMime });
-        if (merged.size > 2048 && merged.size <= 3 * 1024 * 1024) {
-          audioBase64 = await blobToBase64(merged);
-        }
-      } catch (_) {}
     }
 
     const result = {
       videoKey: state.videoKey,
       url: pageSnap.url || location.href,
       title: pageSnap.title || clean(document.title),
-      mediaVersion: state.mediaVersion,
       hasMedia: state.hasMedia,
-      hasSubtitles: state.subtitlesMap.size > 0,
-      markdown: pageSnap.markdown + (mediaLines.length > 0 ? "\n" + mediaLines.join("\n") : ""),
-      audioBase64: audioBase64,
-      audioMime: state.audioMime
+      currentTimeSec: Math.floor(state.currentTime || 0),
+      durationSec: Math.floor(state.duration || 0),
+      currentTimeFmt: fmtTime(state.currentTime || 0),
+      durationFmt: fmtTime(state.duration || 0),
+      subtitleCount: state.subtitlesMap.size,
+      chapterCount: state.chapters.length,
+      mediaVersion: state.mediaVersion,
+      markdown: trimmedPageMd + (mediaLines.length > 0 ? "\n" + mediaLines.join("\n") : "")
     };
 
     if (window.AndroidGlicBridge && typeof window.AndroidGlicBridge.onCaptureReady === "function") {
@@ -523,7 +578,9 @@
   setInterval(scanMediaElements, 2500);
 
   window.__GlicMediaUnderstanding = {
+    __v12: true,
     getLightStatus: getLightStatus,
-    buildCombinedPackageAsync: buildCombinedPackageAsync
+    buildCombinedPackageAsync: buildCombinedPackageAsync,
+    seekTo: seekTo
   };
 })();

@@ -231,18 +231,20 @@
                     android:textColor="#1F1F1F"
                     android:textSize="12sp" />
 
-                <!-- 预留多标签页上下文合并入口（点击收录当前页，长按清空） -->
+                <!-- 兜底多标签页参考页入口（Gemini 内联输入框上方胶囊挂载后自动隐藏本栏） -->
                 <Button
                     android:id="@+id/btnAddTabRef"
                     style="?android:attr/borderlessButtonStyle"
-                    android:layout_width="30dp"
-                    android:layout_height="30dp"
+                    android:layout_width="wrap_content"
+                    android:layout_height="28dp"
                     android:minWidth="0dp"
                     android:minHeight="0dp"
-                    android:padding="0dp"
-                    android:text="＋"
+                    android:paddingStart="6dp"
+                    android:paddingEnd="6dp"
+                    android:text="＋ 参考页"
+                    android:textAllCaps="false"
                     android:textColor="#0B57D0"
-                    android:textSize="15sp" />
+                    android:textSize="11.5sp" />
 
                 <Button
                     android:id="@+id/btnToggleShare"

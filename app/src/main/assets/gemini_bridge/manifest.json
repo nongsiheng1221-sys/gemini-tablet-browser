@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "Chrome Glic Sidebar Bridge",
-  "version": "3.0.0",
-  "description": "Mirrors PC Chrome Ask Gemini (Glic): narrow sidebar CSS and silent incremental context attachment.",
+  "version": "4.0.0",
+  "description": "Mirrors PC Chrome Ask Gemini (Glic): zero-attachment Main World RPC context injection, clean UI, clickable [MM:SS] video seeking, and inline reference tabs.",
   "browser_specific_settings": {
     "gecko": {
       "id": "gemini-bridge@tablet.local"
@@ -23,7 +23,7 @@
     {
       "matches": ["https://gemini.google.com/*"],
       "js": ["content.js"],
-      "run_at": "document_idle"
+      "run_at": "document_start"
     }
   ]
 }

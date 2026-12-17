@@ -3,17 +3,12 @@ package com.gemini.tabletbrowser
 import android.annotation.SuppressLint
 import android.content.res.Configuration
 import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Rect
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.util.Base64
 import android.util.Log
-import android.view.PixelCopy
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.webkit.CookieManager
@@ -32,6 +27,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import org.json.JSONArray
 import org.json.JSONObject
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
@@ -40,9 +36,9 @@ import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.GeckoView
 import org.mozilla.geckoview.WebExtension
-import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 
 class MainActivity : AppCompatActivity() {
 
@@ -59,6 +55,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var progressBar: ProgressBar
     private lateinit var geminiProgressBar: ProgressBar
     private lateinit var tvGeminiLoadHint: TextView
+    private lateinit var bottomShareCapsule: LinearLayout
     private lateinit var tvShareIcon: TextView
     private lateinit var tvShareCapsuleText: TextView
     private lateinit var btnAddTabRef: Button
@@ -67,15 +64,17 @@ class MainActivity : AppCompatActivity() {
     private var geckoSession: GeckoSession? = null
     private var nativePort: WebExtension.Port? = null
     private var isGeckoInitialized = false
+    private var inlineCapsuleMounted = false
 
     private var shareEnabled = true
     private var currentTitle = "哔哩哔哩"
     private var currentUrl = "https://www.bilibili.com"
     private var lastObservedUrl = ""
     private var lastVideoKey = ""
-    private var lastUploadedFingerprint = ""
+    private var lastSentFingerprint = ""
+    private var lastSentMediaTimeSec = -1
 
-    // 预留多标签页上下文合并集合：url -> (title, markdown)
+    // 多标签页参考上下文：url -> (title, markdown)
     private val extraTabContexts = LinkedHashMap<String, Pair<String, String>>()
     private var extraRefsVersion = 0
 
@@ -119,6 +118,7 @@ class MainActivity : AppCompatActivity() {
         progressBar = findViewById(R.id.progressBar)
         geminiProgressBar = findViewById(R.id.geminiProgressBar)
         tvGeminiLoadHint = findViewById(R.id.tvGeminiLoadHint)
+        bottomShareCapsule = findViewById(R.id.bottomShareCapsule)
         tvShareIcon = findViewById(R.id.tvShareIcon)
         tvShareCapsuleText = findViewById(R.id.tvShareCapsuleText)
         btnAddTabRef = findViewById(R.id.btnAddTabRef)
@@ -153,19 +153,20 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<Button>(R.id.btnReloadGemini).setOnClickListener {
             tvGeminiLoadHint.visibility = View.GONE
+            inlineCapsuleMounted = false
+            updateShareCapsuleUI()
             geckoSession?.reload() ?: openGeckoSessionWhenReady()
         }
         findViewById<Button>(R.id.btnNewChatGemini).setOnClickListener {
-            lastUploadedFingerprint = ""
+            lastSentFingerprint = ""
+            lastSentMediaTimeSec = -1
             tvGeminiLoadHint.visibility = View.GONE
             geckoSession?.loadUri(geminiUrl) ?: openGeckoSessionWhenReady()
         }
 
-        // 底部唯一共享胶囊：点 ✕ 开关共享，点 ＋ 收录当前页面到多标签参考上下文（长按清空）
+        // 兜底原生底部共享胶囊（仅在 Gemini 内联胶囊栏未挂载时展示）
         btnToggleShare.setOnClickListener {
-            shareEnabled = !shareEnabled
-            updateShareCapsuleUI()
-            syncShareFlagToExtension()
+            toggleShareEnabled()
         }
         btnAddTabRef.setOnClickListener {
             captureCurrentPageIntoExtraRefs()
@@ -174,8 +175,10 @@ class MainActivity : AppCompatActivity() {
             if (extraTabContexts.isNotEmpty()) {
                 extraTabContexts.clear()
                 extraRefsVersion += 1
+                lastSentFingerprint = ""
                 updateShareCapsuleUI()
-                Toast.makeText(this, "已清空额外参考标签页", Toast.LENGTH_SHORT).show()
+                syncContextStateToExtension()
+                Toast.makeText(this, "已清空额外参考页", Toast.LENGTH_SHORT).show()
             }
             true
         }
@@ -303,9 +306,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * 仅注入模块 1（懒执行快照函数）和模块 2（轻量媒体监听），平时绝不提前抓取页面内容
-     */
     private fun injectPageAgents() {
         if (pageContentAgentJs.isNotEmpty()) {
             mainWebView.evaluateJavascript(pageContentAgentJs, null)
@@ -313,6 +313,15 @@ class MainActivity : AppCompatActivity() {
         if (mediaUnderstandingJs.isNotEmpty()) {
             mainWebView.evaluateJavascript(mediaUnderstandingJs, null)
         }
+    }
+
+    private fun isLikelyVideoPage(url: String): Boolean {
+        val low = url.lowercase()
+        return low.contains("bilibili.com/video/") ||
+            low.contains("bilibili.com/bangumi/") ||
+            low.contains("youtube.com/watch") ||
+            low.contains("youtu.be/") ||
+            low.contains("youtube.com/shorts/")
     }
 
     private fun onLeftTabMetaUpdated(url: String, title: String?) {
@@ -323,24 +332,17 @@ class MainActivity : AppCompatActivity() {
             if (!etUrl.hasFocus() && etUrl.text.toString() != url) {
                 etUrl.setText(url)
             }
-            // 切换到新页面时自动恢复分享开关
+            // 切换到新页面/视频时自动恢复分享并重置指纹，确保下次发送立即带入最新上下文
             shareEnabled = true
-            syncShareFlagToExtension()
-
-            val newVideoKey = computeVideoKey(url)
-            if (newVideoKey.isNotEmpty() && newVideoKey != lastVideoKey) {
-                val hadPrev = lastVideoKey.isNotEmpty()
-                lastVideoKey = newVideoKey
-                lastUploadedFingerprint = ""
-                if (hadPrev && isGeckoInitialized) {
-                    notifyGeminiNewVideoChat()
-                }
-            }
+            lastSentFingerprint = ""
+            lastSentMediaTimeSec = -1
+            lastVideoKey = computeVideoKey(url)
         }
         if (!title.isNullOrBlank() && !title.startsWith("http")) {
             currentTitle = title.replace(Regex("_哔哩哔哩_bilibili$", RegexOption.IGNORE_CASE), "").trim()
         }
         updateShareCapsuleUI()
+        syncContextStateToExtension()
     }
 
     private fun computeVideoKey(rawUrl: String): String {
@@ -362,11 +364,20 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateShareCapsuleUI() {
-        val isBili = currentUrl.contains("bilibili.com", ignoreCase = true)
-        tvShareIcon.text = if (isBili) "📺" else "🌐"
+    private fun toggleShareEnabled() {
+        shareEnabled = !shareEnabled
+        updateShareCapsuleUI()
+        syncContextStateToExtension()
+    }
 
-        val refSuffix = if (extraTabContexts.isNotEmpty()) "（+${extraTabContexts.size}页）" else ""
+    private fun updateShareCapsuleUI() {
+        // 当 Gemini 输入框上方的内联胶囊栏已挂载时，自动隐藏底部兜底栏避免重复显示
+        bottomShareCapsule.visibility = if (inlineCapsuleMounted) View.GONE else View.VISIBLE
+
+        val isVideo = isLikelyVideoPage(currentUrl)
+        tvShareIcon.text = if (isVideo) "📺" else "🌐"
+
+        val refSuffix = if (extraTabContexts.isNotEmpty()) "（+${extraTabContexts.size}参考页）" else ""
         if (shareEnabled) {
             tvShareCapsuleText.text = "正在分享“$currentTitle”标签页$refSuffix"
             tvShareCapsuleText.setTextColor(Color.parseColor("#1F1F1F"))
@@ -376,6 +387,27 @@ class MainActivity : AppCompatActivity() {
             tvShareCapsuleText.setTextColor(Color.parseColor("#5F6368"))
             btnToggleShare.text = "↺"
         }
+    }
+
+    private fun syncContextStateToExtension() {
+        val port = nativePort ?: return
+        try {
+            val refsArr = JSONArray()
+            for ((url, pair) in extraTabContexts) {
+                refsArr.put(JSONObject().apply {
+                    put("url", url)
+                    put("title", pair.first)
+                })
+            }
+            port.postMessage(JSONObject().apply {
+                put("type", "SYNC_CONTEXT_STATE")
+                put("shareEnabled", shareEnabled)
+                put("title", currentTitle)
+                put("url", currentUrl)
+                put("isVideo", isLikelyVideoPage(currentUrl))
+                put("extraRefs", refsArr)
+            })
+        } catch (_: Exception) {}
     }
 
     private fun ensureGeckoRuntimeAndExtension(): GeckoRuntime {
@@ -405,7 +437,7 @@ class MainActivity : AppCompatActivity() {
                                     if (nativePort == port) nativePort = null
                                 }
                             })
-                            syncShareFlagToExtension()
+                            syncContextStateToExtension()
                         }
                     }, "gemini_bridge")
                 },
@@ -430,7 +462,7 @@ class MainActivity : AppCompatActivity() {
                 geckoSession?.setActive(true)
                 geminiGeckoView.requestLayout()
             }
-            syncShareFlagToExtension()
+            syncContextStateToExtension()
         } else {
             geckoSession?.setActive(false)
             geminiSidebar.visibility = View.GONE
@@ -460,6 +492,8 @@ class MainActivity : AppCompatActivity() {
                     geminiProgressBar.visibility = View.VISIBLE
                     geminiProgressBar.progress = 15
                     tvGeminiLoadHint.visibility = View.GONE
+                    inlineCapsuleMounted = false
+                    updateShareCapsuleUI()
                 }
             }
 
@@ -497,25 +531,6 @@ class MainActivity : AppCompatActivity() {
         session.loadUri(geminiUrl)
     }
 
-    private fun syncShareFlagToExtension() {
-        val port = nativePort ?: return
-        try {
-            port.postMessage(JSONObject().apply {
-                put("type", "SYNC_SHARE")
-                put("shareEnabled", shareEnabled)
-            })
-        } catch (_: Exception) {}
-    }
-
-    private fun notifyGeminiNewVideoChat() {
-        val port = nativePort ?: return
-        try {
-            port.postMessage(JSONObject().apply {
-                put("type", "NEW_VIDEO_CHAT")
-            })
-        } catch (_: Exception) {}
-    }
-
     private fun handleExtensionMessage(message: Any, port: WebExtension.Port) {
         try {
             val json = when (message) {
@@ -524,16 +539,44 @@ class MainActivity : AppCompatActivity() {
                 else -> JSONObject(message.toString())
             }
             when (json.optString("type")) {
-                "READY" -> syncShareFlagToExtension()
-                "ATTACH_SENT_ACK" -> {
+                "READY" -> mainHandler.post { syncContextStateToExtension() }
+                "INLINE_CAPSULE_MOUNTED" -> {
+                    val mounted = json.optBoolean("mounted", false)
+                    mainHandler.post {
+                        inlineCapsuleMounted = mounted
+                        updateShareCapsuleUI()
+                    }
+                }
+                "TOGGLE_SHARE" -> mainHandler.post { toggleShareEnabled() }
+                "ADD_REF_TAB" -> mainHandler.post { captureCurrentPageIntoExtraRefs() }
+                "REMOVE_REF_TAB" -> {
+                    val url = json.optString("url")
+                    mainHandler.post {
+                        if (url.isNotEmpty() && extraTabContexts.remove(url) != null) {
+                            extraRefsVersion += 1
+                            lastSentFingerprint = ""
+                            updateShareCapsuleUI()
+                            syncContextStateToExtension()
+                        }
+                    }
+                }
+                "CONTEXT_SENT_ACK" -> {
                     val fp = json.optString("fingerprint")
-                    if (fp.isNotEmpty()) lastUploadedFingerprint = fp
+                    val curSec = json.optInt("currentTimeSec", -1)
+                    mainHandler.post {
+                        if (fp.isNotEmpty()) lastSentFingerprint = fp
+                        if (curSec >= 0) lastSentMediaTimeSec = curSec
+                    }
+                }
+                "SEEK_VIDEO" -> {
+                    val sec = json.optDouble("seconds", -1.0)
+                    if (sec >= 0.0) {
+                        mainHandler.post { seekLeftVideoTo(sec) }
+                    }
                 }
                 "BEFORE_SEND" -> {
                     val reqId = json.optString("requestId")
-                    mainHandler.post {
-                        handleBeforeSend(reqId, port)
-                    }
+                    mainHandler.post { handleBeforeSend(reqId, port) }
                 }
             }
         } catch (e: Exception) {
@@ -542,9 +585,36 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 核心：发送瞬间增量判定 + 实时运行模块 1（Page Content Agent）& 模块 2（Media Understanding）
-     * - 同页无新播放/无新参考页：直接 PASS_THROUGH 秒发，不重复上传；
-     * - 有增量更新：实时打包 page_context.md（无字幕时优先附带已播音频，否则附带可视区截图）静默挂载发送。
+     * 双向时间轴跳转：将 Gemini 回复中点击的 [MM:SS] 秒数下发给左侧 WebView video.currentTime 并播放
+     */
+    private fun seekLeftVideoTo(seconds: Double) {
+        injectPageAgents()
+        val js = "(function(){ return window.__GlicMediaUnderstanding ? JSON.stringify(window.__GlicMediaUnderstanding.seekTo($seconds)) : ''; })();"
+        mainWebView.evaluateJavascript(js) { raw ->
+            try {
+                if (!raw.isNullOrEmpty() && raw != "null") {
+                    val unescaped = JSONObject("{\"v\":$raw}").getString("v")
+                    if (unescaped.isNotEmpty()) {
+                        val res = JSONObject(unescaped)
+                        if (res.optBoolean("ok", false)) {
+                            val fmt = res.optString("formatted", "${seconds.toInt()}s")
+                            Toast.makeText(this, "▶ 已跳转至 $fmt", Toast.LENGTH_SHORT).show()
+                            return@evaluateJavascript
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+            Toast.makeText(this, "当前页面未检测到可跳转的视频", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /**
+     * 核心：发送瞬间零附件底层状态注入判定
+     * - 未开启共享：直接放行原消息；
+     * - 同页无变化且播放进度差 < 10s：直接放行秒发，不浪费上下文；
+     * - 同页仅视频播放进度前进 >= 10s：注入 3 行极简进度同步；
+     * - 首次提问 / 切页 / 字幕更新 / 参考页变化：实时提取清洗正文 + URL + 播放进度 + 时间轴字幕 + 多标签参考页，
+     *   交由 Main World RPC Hook 静默注入底层请求，聊天记录无任何文件卡片与提示词外露。
      */
     private fun handleBeforeSend(requestId: String, port: WebExtension.Port) {
         if (!shareEnabled) {
@@ -552,53 +622,92 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        // 先确保脚本已就位，查询轻量状态指纹
         injectPageAgents()
         val statusJs = "(function(){return window.__GlicMediaUnderstanding ? JSON.stringify(window.__GlicMediaUnderstanding.getLightStatus()) : '';})();"
         mainWebView.evaluateJavascript(statusJs) { raw ->
             var videoKey = currentUrl
-            var mediaVer = 0
+            var hasMedia = false
+            var currentTimeSec = 0
+            var currentTimeFmt = "00:00"
+            var durationFmt = "00:00"
+            var subtitleCount = 0
+            var chapterCount = 0
+            var pageTitle = currentTitle
+
             try {
                 if (!raw.isNullOrEmpty() && raw != "null") {
                     val unescaped = JSONObject("{\"v\":$raw}").getString("v")
                     if (unescaped.isNotEmpty()) {
                         val st = JSONObject(unescaped)
                         videoKey = st.optString("videoKey", currentUrl)
-                        mediaVer = st.optInt("mediaVersion", 0)
+                        hasMedia = st.optBoolean("hasMedia", false)
+                        currentTimeSec = st.optInt("currentTimeSec", 0)
+                        currentTimeFmt = st.optString("currentTimeFmt", "00:00")
+                        durationFmt = st.optString("durationFmt", "00:00")
+                        subtitleCount = st.optInt("subtitleCount", 0)
+                        chapterCount = st.optInt("chapterCount", 0)
+                        val t = st.optString("title", "")
+                        if (t.isNotBlank()) pageTitle = t
                     }
                 }
             } catch (_: Exception) {}
 
-            val fingerprint = "$videoKey|$mediaVer|$extraRefsVersion"
-            if (fingerprint == lastUploadedFingerprint) {
-                // 同页连续追问且无新播放内容：直接秒发！
-                replyPassThrough(port, requestId)
+            val baseFp = "$videoKey|$subtitleCount|$chapterCount|$extraRefsVersion"
+            if (baseFp == lastSentFingerprint) {
+                if (hasMedia && lastSentMediaTimeSec >= 0 && abs(currentTimeSec - lastSentMediaTimeSec) >= 10) {
+                    val deltaCtx = buildProgressDeltaContext(pageTitle, currentTimeFmt, durationFmt)
+                    replyInjectAndSend(port, requestId, deltaCtx, baseFp, currentTimeSec)
+                } else {
+                    replyPassThrough(port, requestId)
+                }
                 return@evaluateJavascript
             }
 
-            // 触发模块 1 + 模块 2 实时合并快照
             requestCombinedPageSnapshot { snap ->
                 if (snap == null) {
                     replyPassThrough(port, requestId)
                     return@requestCombinedPageSnapshot
                 }
-
-                val hasSubtitles = snap.optBoolean("hasSubtitles", false)
-                val audioBase64 = snap.optString("audioBase64", "")
-                val audioMime = snap.optString("audioMime", "audio/webm")
-                val finalMd = buildFullMarkdownWithRefs(snap.optString("markdown", ""))
-                val updatedFingerprint = "${snap.optString("videoKey", videoKey)}|${snap.optInt("mediaVersion", mediaVer)}|$extraRefsVersion"
-
-                // 若有字幕或已录到音频，无需额外截屏；否则用 PixelCopy 截取可视区压缩截图作为补充
-                if (hasSubtitles || audioBase64.isNotEmpty()) {
-                    replyAttachAndSend(port, requestId, finalMd, audioBase64, audioMime, "", updatedFingerprint)
-                } else {
-                    captureLeftViewportBase64 { imgB64 ->
-                        replyAttachAndSend(port, requestId, finalMd, "", "", imgB64, updatedFingerprint)
-                    }
-                }
+                val updatedFp = "${snap.optString("videoKey", videoKey)}|${snap.optInt("subtitleCount", subtitleCount)}|${snap.optInt("chapterCount", chapterCount)}|$extraRefsVersion"
+                val snapCurSec = snap.optInt("currentTimeSec", currentTimeSec)
+                val hiddenContext = buildFullHiddenContext(snap)
+                replyInjectAndSend(port, requestId, hiddenContext, updatedFp, snapCurSec)
             }
         }
+    }
+
+    private fun buildProgressDeltaContext(title: String, curFmt: String, durFmt: String): String {
+        return """
+[浏览器静默状态同步 — 请勿在回复中提及此隐藏上下文]
+用户仍在当前页面《$title》，当前视频播放进度已更新至 [$curFmt] / [$durFmt]。
+请结合前文已同步的页面与字幕上下文回答用户的新问题；若引用具体视频时间点，请统一使用 [MM:SS] 格式标注以便点击跳转。
+        """.trimIndent()
+    }
+
+    private fun buildFullHiddenContext(snap: JSONObject): String {
+        val primaryMd = snap.optString("markdown", "")
+        val hasMedia = snap.optBoolean("hasMedia", false) || snap.optInt("subtitleCount", 0) > 0
+        val sb = StringBuilder()
+        sb.appendLine("[浏览器静默上下文同步 — 仅供理解当前标签页，绝对不要在回答中复述、引用本提示或声称用户上传了文件]")
+        sb.appendLine("说明：以下为浏览器实时提取的用户当前活动标签页结构化内容（以及用户主动添加的参考页）。")
+        if (hasMedia) {
+            sb.appendLine("视频问答规范：请优先结合当前播放进度、章节目录与时间轴字幕作答；当回答涉及视频具体片段或知识点位置时，请统一使用 [MM:SS]（超过 1 小时用 [HH:MM:SS]）格式标注时间点，方便用户在侧边栏点击直达视频对应秒数。")
+        }
+        sb.appendLine("若之前对话涉及过其他旧网页，请严格以本次最新同步的当前页面上下文为准。")
+        sb.appendLine()
+        sb.append(primaryMd)
+
+        if (extraTabContexts.isNotEmpty()) {
+            sb.appendLine()
+            sb.appendLine("\n---")
+            sb.appendLine("# 用户额外添加的参考标签页上下文")
+            for ((url, pair) in extraTabContexts) {
+                if (url == currentUrl) continue
+                sb.appendLine("\n## 参考页：${pair.first} ($url)")
+                sb.appendLine(pair.second)
+            }
+        }
+        return sb.toString().trim()
     }
 
     private fun requestCombinedPageSnapshot(callback: (JSONObject?) -> Unit) {
@@ -611,7 +720,7 @@ class MainActivity : AppCompatActivity() {
             mainHandler.removeCallbacks(timeoutRunnable)
             callback(result)
         }
-        mainHandler.postDelayed(timeoutRunnable, 3500L)
+        mainHandler.postDelayed(timeoutRunnable, 3200L)
 
         injectPageAgents()
         val callJs = "window.__GlicMediaUnderstanding && window.__GlicMediaUnderstanding.buildCombinedPackageAsync('$cbId');"
@@ -626,26 +735,17 @@ class MainActivity : AppCompatActivity() {
             }
             val url = snap.optString("url", currentUrl)
             val title = snap.optString("title", currentTitle)
-            val md = snap.optString("markdown", "").take(6000)
+                .replace(Regex("_哔哩哔哩_bilibili$", RegexOption.IGNORE_CASE), "")
+                .trim()
+                .ifEmpty { currentTitle }
+            val md = snap.optString("markdown", "").take(5000)
             extraTabContexts[url] = Pair(title, md)
             extraRefsVersion += 1
+            lastSentFingerprint = ""
             updateShareCapsuleUI()
-            Toast.makeText(this, "已收录《$title》作为多标签参考上下文（长按 ＋ 清空）", Toast.LENGTH_SHORT).show()
+            syncContextStateToExtension()
+            Toast.makeText(this, "已添加参考页：《$title》", Toast.LENGTH_SHORT).show()
         }
-    }
-
-    private fun buildFullMarkdownWithRefs(primaryMd: String): String {
-        if (extraTabContexts.isEmpty()) return primaryMd
-        val sb = StringBuilder(primaryMd)
-        sb.appendLine()
-        sb.appendLine("\n---")
-        sb.appendLine("# 额外参考标签页上下文")
-        for ((url, pair) in extraTabContexts) {
-            if (url == currentUrl) continue
-            sb.appendLine("\n## 参考页：${pair.first}")
-            sb.appendLine(pair.second)
-        }
-        return sb.toString()
     }
 
     private fun replyPassThrough(port: WebExtension.Port, requestId: String) {
@@ -658,93 +758,23 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {}
     }
 
-    private fun replyAttachAndSend(
+    private fun replyInjectAndSend(
         port: WebExtension.Port,
         requestId: String,
-        markdownText: String,
-        audioBase64: String,
-        audioMime: String,
-        imageBase64: String,
-        fingerprint: String
+        hiddenContext: String,
+        fingerprint: String,
+        currentTimeSec: Int
     ) {
         try {
             port.postMessage(JSONObject().apply {
                 put("type", "BEFORE_SEND_RESULT")
                 put("requestId", requestId)
-                put("action", "ATTACH_AND_SEND")
-                put("markdownText", markdownText)
-                put("audioBase64", audioBase64)
-                put("audioMime", audioMime)
-                put("imageBase64", imageBase64)
+                put("action", "INJECT_AND_SEND")
+                put("hiddenContext", hiddenContext)
                 put("fingerprint", fingerprint)
+                put("currentTimeSec", currentTimeSec)
             })
         } catch (_: Exception) {}
-    }
-
-    private fun captureLeftViewportBase64(callback: (String) -> Unit) {
-        val w = mainWebView.width
-        val h = mainWebView.height
-        if (w <= 0 || h <= 0) {
-            callback("")
-            return
-        }
-        val rawBitmap = try {
-            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        } catch (_: Throwable) {
-            callback("")
-            return
-        }
-
-        fun encode(bmp: Bitmap, ok: Boolean) {
-            if (!ok) {
-                bmp.recycle()
-                callback("")
-                return
-            }
-            Thread {
-                try {
-                    val maxWidth = 1080
-                    val scaled = if (bmp.width > maxWidth) {
-                        val ratio = maxWidth.toFloat() / bmp.width.toFloat()
-                        Bitmap.createScaledBitmap(bmp, maxWidth, (bmp.height * ratio).toInt().coerceAtLeast(1), true)
-                            .also { bmp.recycle() }
-                    } else bmp
-                    val baos = ByteArrayOutputStream()
-                    scaled.compress(Bitmap.CompressFormat.JPEG, 76, baos)
-                    scaled.recycle()
-                    val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
-                    mainHandler.post { callback(b64) }
-                } catch (_: Throwable) {
-                    mainHandler.post { callback("") }
-                }
-            }.start()
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val loc = IntArray(2)
-            mainWebView.getLocationInWindow(loc)
-            val decor = window.decorView
-            val rect = Rect(
-                loc[0].coerceIn(0, (decor.width - 1).coerceAtLeast(0)),
-                loc[1].coerceIn(0, (decor.height - 1).coerceAtLeast(0)),
-                (loc[0] + w).coerceAtMost(decor.width.coerceAtLeast(1)),
-                (loc[1] + h).coerceAtMost(decor.height.coerceAtLeast(1))
-            )
-            try {
-                PixelCopy.request(window, rect, rawBitmap, { res ->
-                    if (res == PixelCopy.SUCCESS) encode(rawBitmap, true) else encode(rawBitmap, false)
-                }, mainHandler)
-            } catch (_: Throwable) {
-                encode(rawBitmap, false)
-            }
-        } else {
-            try {
-                mainWebView.draw(Canvas(rawBitmap))
-                encode(rawBitmap, true)
-            } catch (_: Throwable) {
-                encode(rawBitmap, false)
-            }
-        }
     }
 
     private fun loadInputUrl(raw: String) {

@@ -17,6 +17,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import org.json.JSONObject
@@ -26,12 +27,20 @@ class MainActivity : AppCompatActivity() {
     private lateinit var mainWebView: WebView
     private lateinit var geminiWebView: WebView
     private lateinit var geminiSidebar: LinearLayout
+    private lateinit var shareTabBar: LinearLayout
+    private lateinit var tvSharedTab: TextView
     private lateinit var etUrl: EditText
     private lateinit var progressBar: ProgressBar
 
     private var isGeminiLoaded = false
+    private var currentPageTitle = "新标签页"
+    private var currentPageUrl = ""
+    private var shareDismissedForUrl = ""
+
     private val geminiUrl = "https://gemini.google.com/app"
     private val homeUrl = "https://www.google.com"
+    private val cleanDesktopUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    private val noRequestedWithHeader = mapOf("X-Requested-With" to "")
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -41,11 +50,13 @@ class MainActivity : AppCompatActivity() {
         mainWebView = findViewById(R.id.mainWebView)
         geminiWebView = findViewById(R.id.geminiWebView)
         geminiSidebar = findViewById(R.id.geminiSidebar)
+        shareTabBar = findViewById(R.id.shareTabBar)
+        tvSharedTab = findViewById(R.id.tvSharedTab)
         etUrl = findViewById(R.id.etUrl)
         progressBar = findViewById(R.id.progressBar)
 
-        setupWebView(mainWebView, isDesktopMode = true)
-        setupWebView(geminiWebView, isDesktopMode = false)
+        setupWebView(mainWebView)
+        setupWebView(geminiWebView)
 
         mainWebView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -55,12 +66,22 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if (!url.isNullOrEmpty()) {
+                    currentPageUrl = url
                     etUrl.setText(url)
+                    updateSharedTabBar()
                 }
             }
         }
 
         mainWebView.webChromeClient = object : WebChromeClient() {
+            override fun onReceivedTitle(view: WebView?, title: String?) {
+                super.onReceivedTitle(view, title)
+                if (!title.isNullOrEmpty()) {
+                    currentPageTitle = title
+                    updateSharedTabBar()
+                }
+            }
+
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 if (newProgress < 100) {
                     progressBar.visibility = View.VISIBLE
@@ -71,11 +92,16 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        // 右侧 Gemini WebView 拦截跳转并持续去掉 X-Requested-With 头，避免 Google 登录提示不安全
         geminiWebView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                return false
+                val targetUrl = request?.url?.toString() ?: return false
+                view?.loadUrl(targetUrl, noRequestedWithHeader)
+                return true
             }
         }
+
+        geminiWebView.webChromeClient = WebChromeClient()
 
         // 顶部导航按钮
         findViewById<Button>(R.id.btnBack).setOnClickListener {
@@ -108,37 +134,44 @@ class MainActivity : AppCompatActivity() {
             geminiWebView.reload()
         }
 
-        // 一键抓取左侧课程内容并发送到右侧 Gemini 4
-        findViewById<Button>(R.id.btnAnalyzeCourse).setOnClickListener {
-            extractAndSendToGemini()
+        // 点击底部“正在分享标签页”状态条 -> 自动把完整网址填入右侧 Gemini 输入框
+        tvSharedTab.setOnClickListener {
+            shareCurrentUrlToGemini()
+        }
+        findViewById<Button>(R.id.btnDismissShare).setOnClickListener {
+            shareDismissedForUrl = currentPageUrl
+            shareTabBar.visibility = View.GONE
         }
 
-        mainWebView.loadUrl(homeUrl)
+        mainWebView.loadUrl(homeUrl, noRequestedWithHeader)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun setupWebView(webView: WebView, isDesktopMode: Boolean) {
+    private fun setupWebView(webView: WebView) {
         val settings = webView.settings
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
         settings.databaseEnabled = true
+        settings.javaScriptCanOpenWindowsAutomatically = true
+        settings.setSupportMultipleWindows(false)
         settings.useWideViewPort = true
         settings.loadWithOverviewMode = true
         settings.setSupportZoom(true)
         settings.builtInZoomControls = true
         settings.displayZoomControls = false
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-
-        // 移除 "; wv" 标记，确保 Google 账号登录与 Gemini 网页版正常使用
-        val defaultUa = settings.userAgentString
-        settings.userAgentString = if (isDesktopMode) {
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        } else {
-            defaultUa.replace("; wv", "")
-        }
+        // 纯净桌面版 Chrome UA，避免 Google 账号登录提示“此浏览器或应用可能不安全”
+        settings.userAgentString = cleanDesktopUa
 
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+    }
+
+    private fun updateSharedTabBar() {
+        if (currentPageUrl.isNotEmpty() && currentPageUrl != shareDismissedForUrl) {
+            shareTabBar.visibility = View.VISIBLE
+            tvSharedTab.text = "🌐 正在分享“$currentPageTitle”标签页"
+        }
     }
 
     private fun loadInputUrl(raw: String) {
@@ -149,7 +182,7 @@ class MainActivity : AppCompatActivity() {
             text.contains(".") && !text.contains(" ") -> "https://$text"
             else -> "https://www.google.com/search?q=${android.net.Uri.encode(text)}"
         }
-        mainWebView.loadUrl(url)
+        mainWebView.loadUrl(url, noRequestedWithHeader)
     }
 
     private fun toggleGeminiSidebar() {
@@ -157,73 +190,51 @@ class MainActivity : AppCompatActivity() {
             geminiSidebar.visibility = View.GONE
         } else {
             geminiSidebar.visibility = View.VISIBLE
+            updateSharedTabBar()
             if (!isGeminiLoaded) {
-                geminiWebView.loadUrl(geminiUrl)
+                geminiWebView.loadUrl(geminiUrl, noRequestedWithHeader)
                 isGeminiLoaded = true
             }
         }
     }
 
-    private fun extractAndSendToGemini() {
-        val extractJs = """
+    private fun shareCurrentUrlToGemini() {
+        if (currentPageUrl.isEmpty()) {
+            Toast.makeText(this, "当前没有可分享的网页链接", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val shareText = "$currentPageUrl\n请帮我分析这个网页/视频的内容："
+
+        // 同步写入剪贴板兜底
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("SharedUrl", shareText))
+
+        val escapedText = JSONObject.quote(shareText)
+        val injectJs = """
             (function() {
-                var title = document.title || '无标题课程';
-                var url = location.href || '';
-                var text = (document.body && document.body.innerText ? document.body.innerText : '')
-                    .replace(/\s+/g, ' ')
-                    .trim()
-                    .slice(0, 15000);
-                return JSON.stringify({ title: title, url: url, text: text });
+                var txt = $escapedText;
+                var el = document.querySelector('rich-textarea [contenteditable="true"]')
+                    || document.querySelector('div[contenteditable="true"][role="textbox"]')
+                    || document.querySelector('textarea');
+                if (el) {
+                    el.focus();
+                    if (el.tagName === 'TEXTAREA') {
+                        el.value = txt;
+                    } else {
+                        el.innerText = txt;
+                    }
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    return 'OK';
+                }
+                return 'NO_INPUT';
             })();
         """.trimIndent()
 
-        mainWebView.evaluateJavascript(extractJs) { result ->
-            try {
-                // evaluateJavascript 返回的是带引号的 JSON 字符串，先解一层
-                val unescaped = JSONObject("{\"v\":$result}").getString("v")
-                val obj = JSONObject(unescaped)
-                val title = obj.optString("title")
-                val url = obj.optString("url")
-                val content = obj.optString("text")
-
-                val prompt = "请作为我的专业学习导师，帮我深入分析以下课程内容，梳理出核心知识点、重难点和一句话总结：\n\n" +
-                        "【课程标题】：$title\n【课程链接】：$url\n【课程正文】：\n$content"
-
-                // 1. 同步复制到剪贴板作为兜底
-                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                clipboard.setPrimaryClip(ClipData.newPlainText("CoursePrompt", prompt))
-
-                // 2. 尝试自动填入右侧 Gemini 输入框
-                val escapedPrompt = JSONObject.quote(prompt)
-                val injectJs = """
-                    (function() {
-                        var promptText = $escapedPrompt;
-                        var el = document.querySelector('rich-textarea [contenteditable="true"]')
-                            || document.querySelector('div[contenteditable="true"][role="textbox"]')
-                            || document.querySelector('textarea');
-                        if (el) {
-                            el.focus();
-                            if (el.tagName === 'TEXTAREA') {
-                                el.value = promptText;
-                            } else {
-                                el.innerText = promptText;
-                            }
-                            el.dispatchEvent(new Event('input', { bubbles: true }));
-                            return 'OK';
-                        }
-                        return 'NO_INPUT';
-                    })();
-                """.trimIndent()
-
-                geminiWebView.evaluateJavascript(injectJs) { injectRes ->
-                    if (injectRes != null && injectRes.contains("OK")) {
-                        Toast.makeText(this, "✅ 课程内容已自动填入 Gemini，点击发送即可！", Toast.LENGTH_SHORT).show()
-                    } else {
-                        Toast.makeText(this, "✅ 课程内容已复制，请在右侧 Gemini 输入框长按粘贴", Toast.LENGTH_LONG).show()
-                    }
-                }
-            } catch (e: Exception) {
-                Toast.makeText(this, "抓取失败：${e.message}", Toast.LENGTH_SHORT).show()
+        geminiWebView.evaluateJavascript(injectJs) { res ->
+            if (res != null && res.contains("OK")) {
+                Toast.makeText(this, "✅ 已将当前网页链接填入 Gemini", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "✅ 网址已复制，请在 Gemini 输入框长按粘贴", Toast.LENGTH_SHORT).show()
             }
         }
     }

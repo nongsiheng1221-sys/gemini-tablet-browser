@@ -56,7 +56,7 @@
             android:layout_marginEnd="8dp"
             android:layout_weight="1"
             android:background="#FFFFFF"
-            android:hint="输入课程网址或搜索内容..."
+            android:hint="输入网址或搜索内容..."
             android:imeOptions="actionGo"
             android:inputType="textUri"
             android:paddingStart="14dp"
@@ -70,12 +70,12 @@
             android:id="@+id/btnToggleGemini"
             android:layout_width="wrap_content"
             android:layout_height="38dp"
-            android:backgroundTint="#1A73E8"
+            android:backgroundTint="#D3E3FD"
             android:paddingStart="14dp"
             android:paddingEnd="14dp"
             android:text="✨ 问问 Gemini"
             android:textAllCaps="false"
-            android:textColor="#FFFFFF"
+            android:textColor="#041E49"
             android:textSize="13sp" />
     </LinearLayout>
 
@@ -103,43 +103,30 @@
             android:layout_height="match_parent"
             android:layout_weight="1" />
 
-        <!-- 右侧：桌面端同款 Gemini 侧边栏 -->
+        <!-- 右侧：1:1 复刻桌面端 Gemini 侧边栏 -->
         <LinearLayout
             android:id="@+id/geminiSidebar"
             android:layout_width="400dp"
             android:layout_height="match_parent"
-            android:background="#FFFFFF"
+            android:background="#F8F9FA"
             android:elevation="8dp"
             android:orientation="vertical"
             android:visibility="gone">
 
-            <!-- 侧边栏顶栏 -->
+            <!-- 极简顶栏（同桌面端） -->
             <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="46dp"
+                android:layout_height="40dp"
                 android:background="#F8F9FA"
-                android:gravity="center_vertical"
+                android:gravity="center_vertical|end"
                 android:orientation="horizontal"
-                android:paddingStart="10dp"
                 android:paddingEnd="6dp">
-
-                <Button
-                    android:id="@+id/btnAnalyzeCourse"
-                    android:layout_width="0dp"
-                    android:layout_height="34dp"
-                    android:layout_weight="1"
-                    android:backgroundTint="#E8F0FE"
-                    android:padding="0dp"
-                    android:text="📚 一键抓取当前课程并提问"
-                    android:textAllCaps="false"
-                    android:textColor="#0B57D0"
-                    android:textSize="12sp" />
 
                 <Button
                     android:id="@+id/btnReloadGemini"
                     style="?android:attr/borderlessButtonStyle"
-                    android:layout_width="36dp"
-                    android:layout_height="36dp"
+                    android:layout_width="34dp"
+                    android:layout_height="34dp"
                     android:minWidth="0dp"
                     android:padding="0dp"
                     android:text="↻"
@@ -149,8 +136,8 @@
                 <Button
                     android:id="@+id/btnCloseGemini"
                     style="?android:attr/borderlessButtonStyle"
-                    android:layout_width="36dp"
-                    android:layout_height="36dp"
+                    android:layout_width="34dp"
+                    android:layout_height="34dp"
                     android:minWidth="0dp"
                     android:padding="0dp"
                     android:text="✕"
@@ -158,17 +145,50 @@
                     android:textSize="16sp" />
             </LinearLayout>
 
-            <View
-                android:layout_width="match_parent"
-                android:layout_height="1dp"
-                android:background="#E0E2E5" />
-
-            <!-- 右侧独立 Gemini 网页容器（直接登录你的 Gemini 4 会员） -->
+            <!-- 右侧独立 Gemini 网页容器 -->
             <WebView
                 android:id="@+id/geminiWebView"
                 android:layout_width="match_parent"
                 android:layout_height="0dp"
                 android:layout_weight="1" />
+
+            <!-- 底部桌面端同款“正在分享当前标签页”状态条 -->
+            <LinearLayout
+                android:id="@+id/shareTabBar"
+                android:layout_width="match_parent"
+                android:layout_height="40dp"
+                android:layout_marginStart="10dp"
+                android:layout_marginEnd="10dp"
+                android:layout_marginBottom="8dp"
+                android:background="#FFFFFF"
+                android:elevation="2dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="12dp"
+                android:paddingEnd="6dp">
+
+                <TextView
+                    android:id="@+id/tvSharedTab"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:ellipsize="end"
+                    android:singleLine="true"
+                    android:text="🌐 正在分享当前标签页（点击发给 Gemini）"
+                    android:textColor="#1F1F1F"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/btnDismissShare"
+                    style="?android:attr/borderlessButtonStyle"
+                    android:layout_width="28dp"
+                    android:layout_height="28dp"
+                    android:minWidth="0dp"
+                    android:padding="0dp"
+                    android:text="✕"
+                    android:textColor="#5F6368"
+                    android:textSize="13sp" />
+            </LinearLayout>
         </LinearLayout>
     </LinearLayout>
 </LinearLayout>

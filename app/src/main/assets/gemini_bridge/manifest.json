@@ -1,0 +1,26 @@
+{
+  "manifest_version": 2,
+  "name": "Gemini Tablet Tab Share Bridge",
+  "version": "1.0.0",
+  "description": "Automatically shares the active left-pane tab title and URL with Gemini sidebar.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "gemini-bridge@tablet.local"
+    }
+  },
+  "permissions": [
+    "nativeMessaging",
+    "geckoViewAddons",
+    "https://gemini.google.com/*"
+  ],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
